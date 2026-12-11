@@ -1,0 +1,6 @@
+{
+  "name": "Intune Update Manager",
+  "description": "Enterprise Windows Update Management Dashboard for IT Administrators integrating Microsoft Intune, Windows Update for Business, compliance tracking, update rings, policies, and audit reporting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
