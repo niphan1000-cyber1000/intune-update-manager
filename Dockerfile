@@ -1,14 +1,14 @@
-# Stage 1: Build frontend assets and install production-only dependencies
-FROM node:22-alpine AS builder
+# Stage 1: Build frontend assets deterministically from bun.lock
+FROM oven/bun:1-alpine AS builder
 WORKDIR /app
 
-COPY package.json bun.lock* ./
-RUN npm ci
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile
 
 COPY . .
-RUN npm run build && npm prune --omit=dev
+RUN bun run build
 
-# Stage 2: Hardened non-root production runtime
+# Stage 2: Hardened non-root Node.js 22 runtime
 FROM node:22-alpine AS runtime
 WORKDIR /app
 
