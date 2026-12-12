@@ -441,6 +441,7 @@ export function App() {
               userRole={sessionUser.role}
               currentUserEmail={sessionUser.email}
               readOnlyDemoMode={readOnlyActive}
+              dataSource={apiMeta?.dataSource}
               onDataChanged={loadDashboard}
             />
           )}

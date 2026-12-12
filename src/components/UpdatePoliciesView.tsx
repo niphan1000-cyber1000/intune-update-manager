@@ -14,6 +14,7 @@ import {
 import React, { useEffect, useState } from 'react';
 import type {
   AdminRole,
+  DataSourceMode,
   DeploymentGroupType,
   PolicyChangeRequest,
   UpdateRingPolicy,
@@ -26,6 +27,7 @@ interface UpdatePoliciesViewProps {
   userRole: AdminRole;
   currentUserEmail?: string;
   readOnlyDemoMode: boolean;
+  dataSource?: DataSourceMode;
   onDataChanged: () => void;
 }
 
@@ -43,6 +45,7 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
   userRole,
   currentUserEmail,
   readOnlyDemoMode,
+  dataSource,
   onDataChanged,
 }) => {
   const [activeTab, setActiveTab] = useState<PolicyTab>('rings');
@@ -784,65 +787,81 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
 
           {/* TAB 4: DRIVER UPDATE POLICIES */}
           {activeTab === 'drivers' && (
-            <div className="rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-slate-600 dark:text-slate-400 font-medium">
-                    <th className="py-2.5 px-4">Driver Update Profile</th>
-                    <th className="py-2.5 px-4 whitespace-nowrap">Deployment Group</th>
-                    <th className="py-2.5 px-4 whitespace-nowrap">Approval Method</th>
-                    <th className="py-2.5 px-4 whitespace-nowrap">Deferral</th>
-                    <th className="py-2.5 px-4 text-right whitespace-nowrap">Approved / Pending Review</th>
-                    <th className="py-2.5 px-4 text-right whitespace-nowrap">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {data.driverPolicies.map((dp) => (
-                    <tr key={dp.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                      <td className="py-3 px-4">
-                        <div className="font-medium text-slate-900 dark:text-slate-100">{dp.name}</div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{dp.description}</div>
-                      </td>
-                      <td className="py-3 px-4 whitespace-nowrap text-slate-700 dark:text-slate-300">{dp.deploymentGroup}</td>
-                      <td className="py-3 px-4 whitespace-nowrap text-slate-800 dark:text-slate-200">{dp.approvalMethod}</td>
-                      <td className="py-3 px-4 font-mono tabular-nums whitespace-nowrap text-slate-700 dark:text-slate-300">
-                        {dp.deferralDays} days
-                      </td>
-                      <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap">
-                        <span className="text-emerald-700 dark:text-emerald-400">{dp.approvedDriversCount}</span>
-                        {' / '}
-                        <span className={dp.pendingReviewCount > 0 ? 'font-semibold text-amber-700 dark:text-amber-400' : 'text-slate-500'}>
-                          {dp.pendingReviewCount} pending
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 text-right whitespace-nowrap">
-                        {canWrite && dp.pendingReviewCount > 0 ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setActionError(null);
-                              setPendingAction({
-                                title: 'Approve Pending Firmware & Drivers',
-                                description: `Approve ${dp.pendingReviewCount} queued recommended driver updates under "${dp.name}".`,
-                                impactSummary: `Targets ${dp.deploymentGroup} endpoints with ${dp.deferralDays}-day rollout deferral.`,
-                                confirmLabel: 'Approve Drivers',
-                                run: async () => {
-                                  await apiClient.updateDriverPolicy(dp.id, { approvePendingDrivers: true, confirmed: true });
-                                },
-                              });
-                            }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-sky-700 hover:bg-sky-800 rounded"
-                          >
-                            <Check className="w-3 h-3" /> Approve Queue
-                          </button>
-                        ) : (
-                          <span className="text-slate-400">{dp.pendingReviewCount === 0 ? 'Queue clear' : 'Read-only'}</span>
-                        )}
-                      </td>
+            <div className="space-y-3">
+              {dataSource && dataSource !== 'mock-demo' && (
+                <div className="p-3 rounded border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200">
+                  Driver Update policies are currently synchronized in <strong>read-only mode</strong> from Microsoft Graph WUfB Deployment Service. Driver catalog approvals remain disabled until full catalog approval integration is enabled.
+                </div>
+              )}
+              <div className="rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-slate-600 dark:text-slate-400 font-medium">
+                      <th className="py-2.5 px-4">Driver Update Profile</th>
+                      <th className="py-2.5 px-4 whitespace-nowrap">Deployment Group</th>
+                      <th className="py-2.5 px-4 whitespace-nowrap">Approval Method</th>
+                      <th className="py-2.5 px-4 whitespace-nowrap">Deferral</th>
+                      <th className="py-2.5 px-4 text-right whitespace-nowrap">Approved / Pending Review</th>
+                      <th className="py-2.5 px-4 text-right whitespace-nowrap">Action</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {data.driverPolicies.map((dp) => {
+                      const driverWriteAllowed = canWrite && (!dataSource || dataSource === 'mock-demo');
+                      return (
+                        <tr key={dp.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                          <td className="py-3 px-4">
+                            <div className="font-medium text-slate-900 dark:text-slate-100">{dp.name}</div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{dp.description}</div>
+                          </td>
+                          <td className="py-3 px-4 whitespace-nowrap text-slate-700 dark:text-slate-300">{dp.deploymentGroup}</td>
+                          <td className="py-3 px-4 whitespace-nowrap text-slate-800 dark:text-slate-200">{dp.approvalMethod}</td>
+                          <td className="py-3 px-4 font-mono tabular-nums whitespace-nowrap text-slate-700 dark:text-slate-300">
+                            {dp.deferralDays} days
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap">
+                            <span className="text-emerald-700 dark:text-emerald-400">{dp.approvedDriversCount}</span>
+                            {' / '}
+                            <span className={dp.pendingReviewCount > 0 ? 'font-semibold text-amber-700 dark:text-amber-400' : 'text-slate-500'}>
+                              {dp.pendingReviewCount} pending
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            {driverWriteAllowed && dp.pendingReviewCount > 0 ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setActionError(null);
+                                  setPendingAction({
+                                    title: 'Approve Pending Firmware & Drivers',
+                                    description: `Approve ${dp.pendingReviewCount} queued recommended driver updates under "${dp.name}".`,
+                                    impactSummary: `Targets ${dp.deploymentGroup} endpoints with ${dp.deferralDays}-day rollout deferral.`,
+                                    confirmLabel: 'Approve Drivers',
+                                    run: async () => {
+                                      await apiClient.updateDriverPolicy(dp.id, { approvePendingDrivers: true, confirmed: true });
+                                    },
+                                  });
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-sky-700 hover:bg-sky-800 rounded"
+                              >
+                                <Check className="w-3 h-3" /> Approve Queue
+                              </button>
+                            ) : (
+                              <span className="text-slate-400">
+                                {dataSource && dataSource !== 'mock-demo'
+                                  ? 'Disabled (Live Read-Only)'
+                                  : dp.pendingReviewCount === 0
+                                    ? 'Queue clear'
+                                    : 'Read-only'}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
 

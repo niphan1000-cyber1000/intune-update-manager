@@ -144,37 +144,42 @@ describe('Microsoft Graph Client, Sync Worker & Entra OIDC Controls', () => {
     process.env.AZURE_CLIENT_ID = '22222222-2222-2222-2222-222222222222';
     process.env.AZURE_CLIENT_SECRET = 'dummy-secret-for-unit-test';
 
-    const syncFetchMock = vi
-      .fn()
-      // 1. Token
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify({ access_token: 'tok-sync', expires_in: 3600 }), { status: 200 })
-      )
-      // 2. Probe /organization
-      .mockResolvedValueOnce(new Response(JSON.stringify({ value: [{ id: 'org-1' }] }), { status: 200 }))
-      // 3. Managed devices (with duplicate id to verify dedup)
-      .mockResolvedValueOnce(
-        new Response(
+    const syncFetchMock = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('login.microsoftonline.com')) {
+        return new Response(JSON.stringify({ access_token: 'tok-sync', expires_in: 3600 }), { status: 200 });
+      }
+      if (url.includes('/organization')) {
+        return new Response(JSON.stringify({ value: [{ id: 'org-1' }] }), { status: 200 });
+      }
+      if (url.includes('/deviceManagement/managedDevices/delta')) {
+        return new Response(
           JSON.stringify({
             value: [
               { id: 'graph-dev-100', deviceName: 'LIVE-PC-01', osVersion: '10.0.26100.3476', complianceState: 'compliant' },
               { id: 'graph-dev-100', deviceName: 'LIVE-PC-01', osVersion: '10.0.26100.3476', complianceState: 'compliant' },
             ],
+            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/deviceManagement/managedDevices/delta?$deltatoken=tok-initial',
           }),
           { status: 200 }
-        )
-      )
-      // 4. Update rings
-      .mockResolvedValueOnce(
-        new Response(
+        );
+      }
+      if (url.includes('/assignments')) {
+        return new Response(JSON.stringify({ value: [] }), { status: 200 });
+      }
+      if (url.includes('/deviceManagement/deviceConfigurations')) {
+        return new Response(
           JSON.stringify({
             value: [{ id: 'graph-ring-100', displayName: 'Live Production Ring', qualityUpdatesDeferralPeriodInDays: 4 }],
           }),
           { status: 200 }
-        )
-      )
-      // 5. WUfB DS deployments
-      .mockResolvedValueOnce(new Response(JSON.stringify({ value: [] }), { status: 200 }));
+        );
+      }
+      if (url.includes('/admin/windows/updates/deployments') || url.includes('/admin/windows/updates/updatePolicies')) {
+        return new Response(JSON.stringify({ value: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ value: [] }), { status: 200 });
+    });
 
     vi.stubGlobal('fetch', syncFetchMock);
 
@@ -183,11 +188,13 @@ describe('Microsoft Graph Client, Sync Worker & Entra OIDC Controls', () => {
       expect(job.status).toBe('Succeeded');
       expect(job.devicesSynced).toBe(1);
       expect(job.policiesSynced).toBe(1);
+      expect(job.deltaTokenSaved).toBe(true);
 
       const syncedDevices = await repository.listDevices();
       expect(syncedDevices).toHaveLength(1);
       expect(syncedDevices[0].deviceName).toBe('LIVE-PC-01');
     } finally {
+      await repository.setSyncDeltaLink('managedDevices', null);
       mockStore.devices = snapshotDevices;
       mockStore.updateRings = snapshotRings;
       delete process.env.INTUNE_DATA_SOURCE;

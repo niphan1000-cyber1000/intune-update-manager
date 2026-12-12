@@ -9,6 +9,7 @@ import {
 import type {
   AdminRole,
   AuditLogEntry,
+  ComplianceTrendPoint,
   DeploymentGroup,
   DeploymentGroupType,
   DeviceUpdateHistoryItem,
@@ -146,6 +147,9 @@ const previewAppendOnlyAuditLogs: AuditLogEntry[] = [...mockStore.auditLogs];
 let previewClaimedAdminHash: string | null = null;
 const previewSessions = new Map<string, { user: SessionUser; issuedAt: number; expiresAt: number }>();
 const previewOidcStates = new Map<string, { nonce: string; codeVerifier: string; expiresAt: number }>();
+const previewSyncDeltaLinks = new Map<string, string>();
+const previewDistributedLocks = new Map<string, { ownerId: string; expiresAtMs: number }>();
+const previewComplianceSnapshots: ComplianceTrendPoint[] = [];
 
 function safeIso(d: Date | string | null | undefined, fallback = new Date().toISOString()): string {
   if (!d) return fallback;
@@ -1192,12 +1196,16 @@ export const repository = {
 
   async applySyncedGraphSnapshot(payload: {
     devices: ManagedWindowsDevice[];
+    removedDeviceIds?: string[];
+    isDelta?: boolean;
     updateRings: UpdateRingPolicy[];
     featurePolicies?: FeatureUpdatePolicy[];
     qualityPolicies?: QualityUpdatePolicy[];
     driverPolicies?: DriverUpdatePolicy[];
     deploymentGroups?: DeploymentGroup[];
   }): Promise<void> {
+    const isDelta = Boolean(payload.isDelta);
+    const removedIds = payload.removedDeviceIds ?? [];
     const pool = getActivePoolOrThrowInProd();
     if (pool) {
       const client = await pool.connect();
@@ -1211,7 +1219,7 @@ export const repository = {
                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW())
                ON CONFLICT (entra_group_id) DO UPDATE SET
                  name = EXCLUDED.name, description = EXCLUDED.description, ring_id = EXCLUDED.ring_id,
-                 ring_name = EXCLUDED.ring_name, updated_at = NOW()`,
+                 ring_name = EXCLUDED.ring_name, owner_email = EXCLUDED.owner_email, updated_at = NOW()`,
               [grp.id, grp.entraGroupId, grp.name, grp.tier, grp.description, grp.ringId, grp.ringName, grp.maintenanceWindow, grp.ownerEmail]
             );
           }
@@ -1233,6 +1241,7 @@ export const repository = {
                device_name = EXCLUDED.device_name,
                assigned_user = EXCLUDED.assigned_user,
                user_principal_name = EXCLUDED.user_principal_name,
+               department = EXCLUDED.department,
                windows_edition = EXCLUDED.windows_edition,
                windows_version = EXCLUDED.windows_version,
                os_build = EXCLUDED.os_build,
@@ -1242,6 +1251,9 @@ export const repository = {
                update_status = EXCLUDED.update_status,
                compliance_status = EXCLUDED.compliance_status,
                security_state = EXCLUDED.security_state,
+               deployment_group_id = EXCLUDED.deployment_group_id,
+               deployment_group = EXCLUDED.deployment_group,
+               ring_name = EXCLUDED.ring_name,
                pending_updates_count = EXCLUDED.pending_updates_count,
                bitlocker_encrypted = EXCLUDED.bitlocker_encrypted,
                windows11_eligible = EXCLUDED.windows11_eligible,
@@ -1276,7 +1288,14 @@ export const repository = {
           );
         }
 
-        if (syncedDeviceIds.length > 0) {
+        if (isDelta) {
+          if (removedIds.length > 0) {
+            await client.query(
+              `UPDATE managed_devices SET deleted_at = NOW() WHERE intune_device_id = ANY($1::text[]) AND deleted_at IS NULL`,
+              [removedIds]
+            );
+          }
+        } else if (syncedDeviceIds.length > 0) {
           await client.query(
             `UPDATE managed_devices SET deleted_at = NOW() WHERE intune_device_id <> ALL($1::text[]) AND deleted_at IS NULL`,
             [syncedDeviceIds]
@@ -1294,6 +1313,8 @@ export const repository = {
              ON CONFLICT (id) DO UPDATE SET
                name = EXCLUDED.name,
                description = EXCLUDED.description,
+               deployment_group = EXCLUDED.deployment_group,
+               assigned_group_id = EXCLUDED.assigned_group_id,
                quality_update_deferral_days = EXCLUDED.quality_update_deferral_days,
                feature_update_deferral_days = EXCLUDED.feature_update_deferral_days,
                deadline_quality_days = EXCLUDED.deadline_quality_days,
@@ -1327,6 +1348,99 @@ export const repository = {
           );
         }
 
+        for (const fp of payload.featurePolicies ?? []) {
+          await client.query(
+            `INSERT INTO feature_update_policies (
+               id, graph_deployment_id, name, description, api_plane, target_version, rollout_mode,
+               offer_start_date, offer_interval_days, devices_per_offer, assigned_group_id, deployment_group,
+               status, succeeded_count, in_progress_count, failed_count, deleted_at, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,NULL,$17)
+             ON CONFLICT (id) DO UPDATE SET
+               name = EXCLUDED.name, description = EXCLUDED.description, target_version = EXCLUDED.target_version,
+               rollout_mode = EXCLUDED.rollout_mode, assigned_group_id = EXCLUDED.assigned_group_id,
+               deployment_group = EXCLUDED.deployment_group, status = EXCLUDED.status, deleted_at = NULL, updated_at = EXCLUDED.updated_at`,
+            [
+              fp.id,
+              fp.id,
+              fp.name,
+              fp.description,
+              fp.apiPlane,
+              fp.targetVersion,
+              fp.rolloutMode,
+              fp.offerStartDate,
+              fp.offerIntervalDays ?? null,
+              fp.devicesPerOffer ?? null,
+              fp.assignedGroupId,
+              fp.deploymentGroup,
+              fp.status,
+              fp.succeededCount,
+              fp.inProgressCount,
+              fp.failedCount,
+              new Date(fp.lastModified),
+            ]
+          );
+        }
+
+        for (const qp of payload.qualityPolicies ?? []) {
+          await client.query(
+            `INSERT INTO quality_update_policies (
+               id, graph_policy_id, name, description, api_plane, release_id, kb_article, expedite_enabled,
+               days_until_forced_reboot, assigned_group_id, deployment_group, status, installed_count,
+               pending_count, failed_count, deleted_at, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,NULL,$16)
+             ON CONFLICT (id) DO UPDATE SET
+               name = EXCLUDED.name, expedite_enabled = EXCLUDED.expedite_enabled,
+               assigned_group_id = EXCLUDED.assigned_group_id, deployment_group = EXCLUDED.deployment_group,
+               status = EXCLUDED.status, deleted_at = NULL, updated_at = EXCLUDED.updated_at`,
+            [
+              qp.id,
+              qp.id,
+              qp.name,
+              qp.description,
+              qp.apiPlane,
+              qp.releaseId,
+              qp.kbArticle,
+              qp.expediteEnabled,
+              qp.daysUntilForcedReboot,
+              qp.assignedGroupId,
+              qp.deploymentGroup,
+              qp.status,
+              qp.installedCount,
+              qp.pendingCount,
+              qp.failedCount,
+              new Date(qp.lastModified),
+            ]
+          );
+        }
+
+        for (const dp of payload.driverPolicies ?? []) {
+          await client.query(
+            `INSERT INTO driver_update_policies (
+               id, graph_policy_id, name, description, api_plane, approval_method, deferral_days,
+               assigned_group_id, deployment_group, approved_drivers_count, pending_review_count, status, deleted_at, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NULL,$13)
+             ON CONFLICT (id) DO UPDATE SET
+               name = EXCLUDED.name, approval_method = EXCLUDED.approval_method, deferral_days = EXCLUDED.deferral_days,
+               assigned_group_id = EXCLUDED.assigned_group_id, deployment_group = EXCLUDED.deployment_group,
+               status = EXCLUDED.status, deleted_at = NULL, updated_at = EXCLUDED.updated_at`,
+            [
+              dp.id,
+              dp.id,
+              dp.name,
+              dp.description,
+              dp.apiPlane,
+              dp.approvalMethod,
+              dp.deferralDays,
+              dp.assignedGroupId,
+              dp.deploymentGroup,
+              dp.approvedDriversCount,
+              dp.pendingReviewCount,
+              dp.status,
+              new Date(dp.lastModified),
+            ]
+          );
+        }
+
         await client.query('COMMIT');
         return;
       } catch (err) {
@@ -1342,7 +1456,23 @@ export const repository = {
     if (payload.deploymentGroups && payload.deploymentGroups.length > 0) {
       target.deploymentGroups = payload.deploymentGroups;
     }
-    target.devices = payload.devices;
+
+    if (isDelta) {
+      const removedSet = new Set(removedIds);
+      const merged = new Map<string, ManagedWindowsDevice>();
+      for (const existing of target.devices) {
+        if (!removedSet.has(existing.deviceId) && !removedSet.has(existing.id)) {
+          merged.set(existing.deviceId, existing);
+        }
+      }
+      for (const dev of payload.devices) {
+        merged.set(dev.deviceId, dev);
+      }
+      target.devices = Array.from(merged.values());
+    } else {
+      target.devices = payload.devices;
+    }
+
     if (payload.updateRings.length > 0) {
       target.updateRings = payload.updateRings;
     }
@@ -1790,5 +1920,177 @@ export const repository = {
     if (!member) return null;
     member.role = role;
     return member;
+  },
+
+  /* ===========================
+     R1.3 / R1.4 / R1.6: DELTA STATE, DISTRIBUTED LOCK & COMPLIANCE SNAPSHOTS
+     =========================== */
+
+  async getSyncDeltaLink(resourceKey: string): Promise<string | null> {
+    const pool = getActivePoolOrThrowInProd();
+    if (pool) {
+      try {
+        const res = await pool.query<{ delta_link: string | null }>(
+          `SELECT delta_link FROM graph_sync_state WHERE resource_key = $1`,
+          [resourceKey]
+        );
+        return res.rows[0]?.delta_link ?? null;
+      } catch (err) {
+        rethrowIfStrict('getSyncDeltaLink', err);
+      }
+    }
+    return previewSyncDeltaLinks.get(resourceKey) ?? null;
+  },
+
+  async setSyncDeltaLink(resourceKey: string, deltaLink: string | null): Promise<void> {
+    if (deltaLink) previewSyncDeltaLinks.set(resourceKey, deltaLink);
+    else previewSyncDeltaLinks.delete(resourceKey);
+
+    const pool = getActivePoolOrThrowInProd();
+    if (pool) {
+      try {
+        if (deltaLink) {
+          await pool.query(
+            `INSERT INTO graph_sync_state (resource_key, delta_link, last_synced_at)
+             VALUES ($1, $2, NOW())
+             ON CONFLICT (resource_key) DO UPDATE SET
+               delta_link = EXCLUDED.delta_link,
+               last_synced_at = NOW()`,
+            [resourceKey, deltaLink]
+          );
+        } else {
+          await pool.query(`DELETE FROM graph_sync_state WHERE resource_key = $1`, [resourceKey]);
+        }
+      } catch (err) {
+        rethrowIfStrict('setSyncDeltaLink', err);
+      }
+    }
+  },
+
+  async acquireDistributedLock(lockName: string, ownerId: string, ttlSeconds = 600): Promise<boolean> {
+    const pool = getActivePoolOrThrowInProd();
+    if (pool) {
+      try {
+        const res = await pool.query<{ lock_name: string }>(
+          `INSERT INTO distributed_locks (lock_name, owner_id, acquired_at, expires_at)
+           VALUES ($1, $2, NOW(), NOW() + ($3 * INTERVAL '1 second'))
+           ON CONFLICT (lock_name) DO UPDATE SET
+             owner_id = EXCLUDED.owner_id,
+             acquired_at = NOW(),
+             expires_at = EXCLUDED.expires_at
+           WHERE distributed_locks.expires_at < NOW() OR distributed_locks.owner_id = EXCLUDED.owner_id
+           RETURNING lock_name`,
+          [lockName, ownerId, ttlSeconds]
+        );
+        return res.rows.length > 0;
+      } catch (err) {
+        rethrowIfStrict('acquireDistributedLock', err);
+      }
+    }
+
+    const now = Date.now();
+    const existing = previewDistributedLocks.get(lockName);
+    if (existing && existing.expiresAtMs > now && existing.ownerId !== ownerId) {
+      return false;
+    }
+    previewDistributedLocks.set(lockName, { ownerId, expiresAtMs: now + ttlSeconds * 1000 });
+    return true;
+  },
+
+  async releaseDistributedLock(lockName: string, ownerId: string): Promise<void> {
+    const existing = previewDistributedLocks.get(lockName);
+    if (existing && existing.ownerId === ownerId) {
+      previewDistributedLocks.delete(lockName);
+    }
+
+    const pool = getActivePoolOrThrowInProd();
+    if (pool) {
+      try {
+        await pool.query(
+          `DELETE FROM distributed_locks WHERE lock_name = $1 AND owner_id = $2`,
+          [lockName, ownerId]
+        );
+      } catch (err) {
+        rethrowIfStrict('releaseDistributedLock', err);
+      }
+    }
+  },
+
+  async isDistributedLockActive(lockName: string): Promise<boolean> {
+    const pool = getActivePoolOrThrowInProd();
+    if (pool) {
+      try {
+        const res = await pool.query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt FROM distributed_locks WHERE lock_name = $1 AND expires_at > NOW()`,
+          [lockName]
+        );
+        return Number(res.rows[0]?.cnt || '0') > 0;
+      } catch (err) {
+        rethrowIfStrict('isDistributedLockActive', err);
+      }
+    }
+    const existing = previewDistributedLocks.get(lockName);
+    return Boolean(existing && existing.expiresAtMs > Date.now());
+  },
+
+  async recordComplianceTrendSnapshot(point: {
+    label: string;
+    compliant: number;
+    upToDate: number;
+    failed: number;
+    totalDevices: number;
+  }): Promise<void> {
+    previewComplianceSnapshots.push({
+      week: point.label,
+      compliant: point.compliant,
+      upToDate: point.upToDate,
+      failed: point.failed,
+      recordedAt: new Date().toISOString(),
+    });
+    if (previewComplianceSnapshots.length > 24) previewComplianceSnapshots.shift();
+
+    const pool = getActivePoolOrThrowInProd();
+    if (pool) {
+      try {
+        await pool.query(
+          `INSERT INTO compliance_trend_snapshots (label, compliant_pct, up_to_date_pct, failed_pct, total_devices)
+           VALUES ($1,$2,$3,$4,$5)`,
+          [point.label, point.compliant, point.upToDate, point.failed, point.totalDevices]
+        );
+      } catch (err) {
+        rethrowIfStrict('recordComplianceTrendSnapshot', err);
+      }
+    }
+  },
+
+  async listComplianceTrendSnapshots(limit = 8): Promise<ComplianceTrendPoint[]> {
+    const pool = getActivePoolOrThrowInProd();
+    if (pool) {
+      try {
+        const res = await pool.query<{
+          label: string;
+          compliant_pct: string;
+          up_to_date_pct: string;
+          failed_pct: string;
+          recorded_at: Date;
+        }>(
+          `SELECT label, compliant_pct, up_to_date_pct, failed_pct, recorded_at
+           FROM compliance_trend_snapshots ORDER BY recorded_at DESC LIMIT $1`,
+          [limit]
+        );
+        return res.rows
+          .map((r) => ({
+            week: r.label,
+            compliant: Number(r.compliant_pct),
+            upToDate: Number(r.up_to_date_pct),
+            failed: Number(r.failed_pct),
+            recordedAt: safeIso(r.recorded_at),
+          }))
+          .reverse();
+      } catch (err) {
+        rethrowIfStrict('listComplianceTrendSnapshots', err);
+      }
+    }
+    return previewComplianceSnapshots.slice(-limit);
   },
 };

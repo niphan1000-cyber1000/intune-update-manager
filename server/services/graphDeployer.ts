@@ -4,10 +4,11 @@ import type { PolicyChangeRequest, UpdateRingPolicy } from '../types.ts';
 import { GraphApiError, graphClient } from './graphClient.ts';
 
 /**
- * Live Microsoft Graph Policy Deployment & Rollback Dispatcher
+ * Live Microsoft Graph Policy Deployment, Verification & Rollback Dispatcher
  * Routes changes cleanly across the two Microsoft update planes:
  * - Intune Device Management: /deviceManagement/deviceConfigurations
  * - Windows Update for Business DS: /admin/windows/updates/deployments
+ * - Entra ID Group Membership: /groups/{groupId}/members
  */
 
 export class UnsupportedGraphOperationError extends Error {
@@ -18,6 +19,14 @@ export class UnsupportedGraphOperationError extends Error {
     super(message);
     this.name = 'UnsupportedGraphOperationError';
   }
+}
+
+export interface GraphExecutionResult {
+  executedOnGraph: boolean;
+  verifiedOnGraph: boolean;
+  outcome: 'Succeeded' | 'Simulated (Mock Mode)';
+  graphPolicyId?: string;
+  details: string;
 }
 
 function toGraphAutoMode(behavior?: string): string {
@@ -33,12 +42,70 @@ function toGraphAutoMode(behavior?: string): string {
   }
 }
 
+interface GraphRingResponse {
+  id?: string;
+  displayName?: string;
+  qualityUpdatesDeferralPeriodInDays?: number;
+  featureUpdatesDeferralPeriodInDays?: number;
+  deadlineForQualityUpdatesInDays?: number;
+  deadlineGracePeriodInDays?: number;
+  qualityUpdatesPaused?: boolean;
+}
+
+async function verifyRingOnGraph(
+  ringId: string,
+  expected: {
+    qualityUpdatesDeferralPeriodInDays?: number;
+    featureUpdatesDeferralPeriodInDays?: number;
+    deadlineForQualityUpdatesInDays?: number;
+    qualityUpdatesPaused?: boolean;
+  }
+): Promise<void> {
+  const verified = await graphClient.request<GraphRingResponse>(
+    `/deviceManagement/deviceConfigurations/${encodeURIComponent(ringId)}`
+  );
+  if (!verified || verified.id !== ringId) {
+    throw new GraphApiError(
+      `Graph read-back verification failed: Update Ring ${ringId} was not returned.`,
+      502,
+      'GRAPH_VERIFICATION_FAILED'
+    );
+  }
+  const checks: Array<[keyof typeof expected, unknown, unknown]> = [
+    [
+      'qualityUpdatesDeferralPeriodInDays',
+      expected.qualityUpdatesDeferralPeriodInDays,
+      verified.qualityUpdatesDeferralPeriodInDays,
+    ],
+    [
+      'featureUpdatesDeferralPeriodInDays',
+      expected.featureUpdatesDeferralPeriodInDays,
+      verified.featureUpdatesDeferralPeriodInDays,
+    ],
+    [
+      'deadlineForQualityUpdatesInDays',
+      expected.deadlineForQualityUpdatesInDays,
+      verified.deadlineForQualityUpdatesInDays,
+    ],
+    ['qualityUpdatesPaused', expected.qualityUpdatesPaused, verified.qualityUpdatesPaused],
+  ];
+  for (const [field, want, got] of checks) {
+    if (want !== undefined && got !== undefined && want !== got) {
+      throw new GraphApiError(
+        `Graph verification mismatch on ${String(field)}: expected ${String(want)}, observed ${String(got)}.`,
+        502,
+        'GRAPH_VERIFICATION_FAILED'
+      );
+    }
+  }
+}
+
 export async function executePolicyChangeOnGraph(
   cr: PolicyChangeRequest,
   actorEmail: string,
   targetRing?: UpdateRingPolicy,
   isRollback = false
-): Promise<{ executedOnGraph: boolean; outcome: 'Succeeded' | 'Simulated (Mock Mode)'; details: string }> {
+): Promise<GraphExecutionResult> {
   const requestedMode = (process.env.INTUNE_DATA_SOURCE || 'mock').toLowerCase();
   const requireLiveGraph = requestedMode === 'graph' || isProductionEnvironment();
 
@@ -54,10 +121,10 @@ export async function executePolicyChangeOnGraph(
       details,
       executedBy: actorEmail,
     });
-    return { executedOnGraph: false, outcome: 'Simulated (Mock Mode)', details };
+    return { executedOnGraph: false, verifiedOnGraph: false, outcome: 'Simulated (Mock Mode)', details };
   }
 
-  if (!graphClient.isEntraConfigured()) {
+  if (requireLiveGraph && !graphClient.isEntraConfigured()) {
     const errMsg =
       'Microsoft Graph policy execution blocked: Entra ID credentials are not configured and mock fallback is disabled.';
     await repository.recordPolicyDeployment({
@@ -69,6 +136,12 @@ export async function executePolicyChangeOnGraph(
       executedBy: actorEmail,
     });
     throw new GraphApiError(errMsg, 503);
+  }
+
+  if (cr.changeType === 'Approve Driver Batch' && requireLiveGraph) {
+    throw new UnsupportedGraphOperationError(
+      'Driver Update batch approval via Microsoft Graph WUfB Deployment Service is disabled until catalog approval integration is ready.'
+    );
   }
 
   const values = isRollback ? cr.previousSnapshot : cr.payload;
@@ -110,7 +183,24 @@ export async function executePolicyChangeOnGraph(
         body,
       });
 
-      const details = `Rolled back Intune WUfB Update Ring ${cr.targetPolicyId} via Microsoft Graph.`;
+      await verifyRingOnGraph(cr.targetPolicyId, {
+        qualityUpdatesDeferralPeriodInDays:
+          typeof body.qualityUpdatesDeferralPeriodInDays === 'number'
+            ? body.qualityUpdatesDeferralPeriodInDays
+            : undefined,
+        featureUpdatesDeferralPeriodInDays:
+          typeof body.featureUpdatesDeferralPeriodInDays === 'number'
+            ? body.featureUpdatesDeferralPeriodInDays
+            : undefined,
+        deadlineForQualityUpdatesInDays:
+          typeof body.deadlineForQualityUpdatesInDays === 'number'
+            ? body.deadlineForQualityUpdatesInDays
+            : undefined,
+        qualityUpdatesPaused:
+          typeof body.qualityUpdatesPaused === 'boolean' ? body.qualityUpdatesPaused : undefined,
+      });
+
+      const details = `Rolled back & verified Intune WUfB Update Ring ${cr.targetPolicyId} via Microsoft Graph.`;
       await repository.recordPolicyDeployment({
         changeRequestId: cr.id,
         policyId: cr.targetPolicyId,
@@ -119,7 +209,13 @@ export async function executePolicyChangeOnGraph(
         details,
         executedBy: actorEmail,
       });
-      return { executedOnGraph: true, outcome: 'Succeeded', details };
+      return {
+        executedOnGraph: true,
+        verifiedOnGraph: true,
+        outcome: 'Succeeded',
+        graphPolicyId: cr.targetPolicyId,
+        details,
+      };
     }
 
     if (cr.changeType === 'Modify Update Ring' && cr.targetPolicyId && values) {
@@ -150,7 +246,24 @@ export async function executePolicyChangeOnGraph(
         body,
       });
 
-      const details = `Patched Intune WUfB Update Ring ${cr.targetPolicyId} via Microsoft Graph.`;
+      await verifyRingOnGraph(cr.targetPolicyId, {
+        qualityUpdatesDeferralPeriodInDays:
+          typeof body.qualityUpdatesDeferralPeriodInDays === 'number'
+            ? body.qualityUpdatesDeferralPeriodInDays
+            : undefined,
+        featureUpdatesDeferralPeriodInDays:
+          typeof body.featureUpdatesDeferralPeriodInDays === 'number'
+            ? body.featureUpdatesDeferralPeriodInDays
+            : undefined,
+        deadlineForQualityUpdatesInDays:
+          typeof body.deadlineForQualityUpdatesInDays === 'number'
+            ? body.deadlineForQualityUpdatesInDays
+            : undefined,
+        qualityUpdatesPaused:
+          typeof body.qualityUpdatesPaused === 'boolean' ? body.qualityUpdatesPaused : undefined,
+      });
+
+      const details = `Patched & verified Intune WUfB Update Ring ${cr.targetPolicyId} via Microsoft Graph.`;
       await repository.recordPolicyDeployment({
         changeRequestId: cr.id,
         policyId: cr.targetPolicyId,
@@ -159,11 +272,17 @@ export async function executePolicyChangeOnGraph(
         details,
         executedBy: actorEmail,
       });
-      return { executedOnGraph: true, outcome: 'Succeeded', details };
+      return {
+        executedOnGraph: true,
+        verifiedOnGraph: true,
+        outcome: 'Succeeded',
+        graphPolicyId: cr.targetPolicyId,
+        details,
+      };
     }
 
     if (cr.changeType === 'Create Update Ring' && values) {
-      await graphClient.request('/deviceManagement/deviceConfigurations', {
+      const created = await graphClient.request<GraphRingResponse>('/deviceManagement/deviceConfigurations', {
         method: 'POST',
         body: {
           '@odata.type': '#microsoft.graph.windowsUpdateForBusinessConfiguration',
@@ -176,20 +295,64 @@ export async function executePolicyChangeOnGraph(
           automaticUpdateMode: toGraphAutoMode(String(values.autoRestartBehavior || '')),
         },
       });
-      const details = `Created Intune WUfB Update Ring "${cr.targetPolicyName}" via Microsoft Graph.`;
+      const createdId = created?.id;
+      if (!createdId) {
+        throw new GraphApiError(
+          'Graph verification failed: POST /deviceConfigurations did not return a policy id.',
+          502,
+          'GRAPH_VERIFICATION_FAILED'
+        );
+      }
+
+      // R1.1: Assign target Entra group when resolved
+      const groups = await repository.listDeploymentGroups();
+      const matchedGroup = groups.find((g) => g.tier === cr.impact.targetGroup);
+      const targetEntraGroupId =
+        typeof values.assignedGroupId === 'string' && values.assignedGroupId.trim()
+          ? values.assignedGroupId.trim()
+          : matchedGroup?.entraGroupId;
+
+      if (targetEntraGroupId && !['unassigned', 'all-devices'].includes(targetEntraGroupId.toLowerCase())) {
+        await graphClient.request(`/deviceManagement/deviceConfigurations/${encodeURIComponent(createdId)}/assign`, {
+          method: 'POST',
+          body: {
+            assignments: [
+              {
+                target: {
+                  '@odata.type': '#microsoft.graph.groupAssignmentTarget',
+                  groupId: targetEntraGroupId,
+                },
+              },
+            ],
+          },
+        });
+      }
+
+      await verifyRingOnGraph(createdId, {
+        qualityUpdatesDeferralPeriodInDays: Number(values.qualityUpdateDeferralDays ?? 5),
+        featureUpdatesDeferralPeriodInDays: Number(values.featureUpdateDeferralDays ?? 0),
+      });
+
+      const details = `Created & verified Intune WUfB Update Ring "${cr.targetPolicyName}" (${createdId}) via Microsoft Graph.`;
       await repository.recordPolicyDeployment({
         changeRequestId: cr.id,
-        policyId: cr.targetPolicyId || cr.id,
+        policyId: createdId,
         apiPlane: 'Intune WUfB Ring API',
         outcome: 'Succeeded',
         details,
         executedBy: actorEmail,
       });
-      return { executedOnGraph: true, outcome: 'Succeeded', details };
+      return {
+        executedOnGraph: true,
+        verifiedOnGraph: true,
+        outcome: 'Succeeded',
+        graphPolicyId: createdId,
+        details,
+      };
     }
 
     if ((cr.changeType === 'Create Feature Policy' || cr.changeType === 'Create Quality Policy') && values) {
-      await graphClient.request('/admin/windows/updates/deployments', {
+      const created = await graphClient.request<{ id?: string }>('/admin/windows/updates/deployments', {
         method: 'POST',
         body: {
           content: {
@@ -210,16 +373,114 @@ export async function executePolicyChangeOnGraph(
           },
         },
       });
-      const details = `Deployed WUfB DS ${cr.changeType} "${cr.targetPolicyName}" via Microsoft Graph.`;
+      const deploymentId = created?.id;
+      if (!deploymentId) {
+        throw new GraphApiError(
+          'Graph verification failed: POST /admin/windows/updates/deployments did not return a deployment id.',
+          502,
+          'GRAPH_VERIFICATION_FAILED'
+        );
+      }
+
+      const verifiedDep = await graphClient.request<{ id?: string }>(
+        `/admin/windows/updates/deployments/${encodeURIComponent(deploymentId)}`
+      );
+      if (!verifiedDep || verifiedDep.id !== deploymentId) {
+        throw new GraphApiError(
+          `Graph read-back verification failed for WUfB deployment ${deploymentId}.`,
+          502,
+          'GRAPH_VERIFICATION_FAILED'
+        );
+      }
+
+      const details = `Deployed & verified WUfB DS ${cr.changeType} "${cr.targetPolicyName}" (${deploymentId}) via Microsoft Graph.`;
       await repository.recordPolicyDeployment({
         changeRequestId: cr.id,
-        policyId: cr.targetPolicyId || cr.id,
+        policyId: deploymentId,
         apiPlane: 'WUfB Deployment Service (Graph)',
         outcome: 'Succeeded',
         details,
         executedBy: actorEmail,
       });
-      return { executedOnGraph: true, outcome: 'Succeeded', details };
+      return {
+        executedOnGraph: true,
+        verifiedOnGraph: true,
+        outcome: 'Succeeded',
+        graphPolicyId: deploymentId,
+        details,
+      };
+    }
+
+    if (cr.changeType === 'Reassign Deployment Group' && values) {
+      const deviceId = String(values.deviceId || '');
+      const targetGroupId = String(values.targetGroupId || '');
+      const [device, groups] = await Promise.all([
+        repository.getDeviceById(deviceId),
+        repository.listDeploymentGroups(),
+      ]);
+      const targetGroup = groups.find((g) => g.id === targetGroupId || g.entraGroupId === targetGroupId);
+      if (!device || !targetGroup) {
+        throw new GraphApiError('Device or target Entra deployment group could not be resolved.', 404);
+      }
+      const prevGroup = groups.find((g) => g.id === device.deploymentGroupId);
+
+      // Resolve Entra directory object ID for the device
+      const directorySearch = await graphClient.request<{ value?: Array<{ id: string }> }>(
+        `/devices?$filter=deviceId eq '${encodeURIComponent(device.azureAdDeviceId)}'&$select=id`
+      );
+      const entraDeviceObjectId = directorySearch.value?.[0]?.id || device.azureAdDeviceId;
+
+      if (prevGroup && prevGroup.entraGroupId !== targetGroup.entraGroupId) {
+        try {
+          await graphClient.request(
+            `/groups/${encodeURIComponent(prevGroup.entraGroupId)}/members/${encodeURIComponent(entraDeviceObjectId)}/$ref`,
+            { method: 'DELETE' }
+          );
+        } catch (delErr) {
+          if (!(delErr instanceof GraphApiError && delErr.status === 404)) {
+            throw delErr;
+          }
+        }
+      }
+
+      await graphClient.request(`/groups/${encodeURIComponent(targetGroup.entraGroupId)}/members/$ref`, {
+        method: 'POST',
+        body: {
+          '@odata.id': `${graphClient.getBaseUrl()}/directoryObjects/${encodeURIComponent(entraDeviceObjectId)}`,
+        },
+      });
+
+      // R1.5 Read-back membership verification
+      const membersCheck = await graphClient.request<{ value?: Array<{ id: string }> }>(
+        `/groups/${encodeURIComponent(targetGroup.entraGroupId)}/members?$filter=id eq '${encodeURIComponent(entraDeviceObjectId)}'&$select=id`
+      );
+      const confirmed = Array.isArray(membersCheck.value)
+        ? membersCheck.value.some((m) => m.id === entraDeviceObjectId)
+        : false;
+      if (!confirmed) {
+        throw new GraphApiError(
+          `Graph membership verification failed: device ${device.deviceName} was not found in Entra group ${targetGroup.entraGroupId}.`,
+          502,
+          'GRAPH_VERIFICATION_FAILED'
+        );
+      }
+
+      const details = `Moved & verified device ${device.deviceName} in Entra group ${targetGroup.entraGroupId}.`;
+      await repository.recordPolicyDeployment({
+        changeRequestId: cr.id,
+        policyId: targetGroup.entraGroupId,
+        apiPlane: 'Intune WUfB Ring API',
+        outcome: 'Succeeded',
+        details,
+        executedBy: actorEmail,
+      });
+      return {
+        executedOnGraph: true,
+        verifiedOnGraph: true,
+        outcome: 'Succeeded',
+        graphPolicyId: targetGroup.entraGroupId,
+        details,
+      };
     }
 
     throw new UnsupportedGraphOperationError(

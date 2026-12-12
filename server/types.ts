@@ -277,6 +277,14 @@ export interface PolicyVersionRecord {
   createdAt: string;
 }
 
+export interface ComplianceTrendPoint {
+  week: string;
+  compliant: number;
+  upToDate: number;
+  failed: number;
+  recordedAt?: string;
+}
+
 export interface GraphSyncJob {
   id: string;
   syncType: 'Initial Full' | 'Delta Incremental' | 'Manual';
@@ -286,6 +294,8 @@ export interface GraphSyncJob {
   devicesSynced: number;
   policiesSynced: number;
   pagesFetched: number;
+  removedCount?: number;
+  deltaTokenSaved?: boolean;
   errorMessage?: string;
 }
 

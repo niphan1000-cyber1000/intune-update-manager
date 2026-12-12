@@ -261,6 +261,45 @@ class MicrosoftGraphClient {
     return { items, pagesFetched };
   }
 
+  async fetchDeltaPages<T extends { id?: string; '@removed'?: unknown }>(
+    initialOrDeltaPath: string,
+    maxPages = 25
+  ): Promise<{ items: T[]; removedIds: string[]; deltaLink: string | null; pagesFetched: number }> {
+    const items: T[] = [];
+    const removedIds: string[] = [];
+    let nextUrl: string | undefined = initialOrDeltaPath;
+    let deltaLink: string | null = null;
+    let pagesFetched = 0;
+
+    while (nextUrl && pagesFetched < maxPages) {
+      const page: {
+        value?: T[];
+        '@odata.nextLink'?: string;
+        '@odata.deltaLink'?: string;
+      } = await this.request(nextUrl);
+
+      if (Array.isArray(page.value)) {
+        for (const entry of page.value) {
+          if (entry && entry['@removed'] && entry.id) {
+            removedIds.push(entry.id);
+          } else if (entry) {
+            items.push(entry);
+          }
+        }
+      }
+
+      pagesFetched += 1;
+      const next = page['@odata.nextLink'];
+      const delta = page['@odata.deltaLink'];
+      if (delta && isAllowedMicrosoftGraphUrl(delta)) {
+        deltaLink = delta;
+      }
+      nextUrl = next && isAllowedMicrosoftGraphUrl(next) ? next : undefined;
+    }
+
+    return { items, removedIds, deltaLink, pagesFetched };
+  }
+
   async probeConnectivity(): Promise<boolean> {
     this.lastProbeAt = new Date().toISOString();
     if (!this.isEntraConfigured()) {

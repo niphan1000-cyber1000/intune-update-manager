@@ -454,10 +454,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div className="flex items-center justify-between gap-2 mb-4">
             <div>
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Update Deployment Trends (8 Weeks)
+                Update Deployment Trends{deploymentTrends.length > 1 ? ` (${deploymentTrends.length} Snapshots)` : ''}
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Weekly compliance percentage across Patch Tuesday release cycles
+                {deploymentTrends.length === 0
+                  ? 'Run Microsoft Graph synchronization to record live compliance trend snapshots'
+                  : deploymentTrends.length === 1
+                    ? 'Current fleet snapshot — multi-cycle trends populate as scheduled syncs complete'
+                    : 'Recorded fleet compliance percentage across synchronization cycles'}
               </p>
             </div>
             <div className="flex items-center gap-4 text-xs text-slate-500 dark:text-slate-400">
@@ -470,38 +474,44 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           </div>
           <div className="h-60 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={deploymentTrends} margin={{ top: 6, right: 8, left: -16, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
-                <XAxis dataKey="week" tick={{ fontSize: 11, fill: axisColor }} axisLine={false} tickLine={false} />
-                <YAxis
-                  domain={[0, 100]}
-                  tick={{ fontSize: 11, fill: axisColor }}
-                  axisLine={false}
-                  tickLine={false}
-                  tickFormatter={(v) => `${v}%`}
-                />
-                <Tooltip contentStyle={tooltipStyle} formatter={(value) => [`${value ?? 0}%`, '']} />
-                <Area
-                  type="monotone"
-                  dataKey="compliant"
-                  name="Compliant"
-                  stroke="#0284C7"
-                  strokeWidth={2}
-                  fill="#0284C7"
-                  fillOpacity={darkMode ? 0.16 : 0.1}
-                />
-                <Area
-                  type="monotone"
-                  dataKey="upToDate"
-                  name="Up to Date"
-                  stroke="#16A34A"
-                  strokeWidth={2}
-                  fill="#16A34A"
-                  fillOpacity={darkMode ? 0.1 : 0.06}
-                />
-              </AreaChart>
-            </ResponsiveContainer>
+            {deploymentTrends.length === 0 ? (
+              <div className="h-full flex items-center justify-center text-xs text-slate-500 dark:text-slate-400 border border-dashed border-slate-200 dark:border-slate-800 rounded">
+                No compliance snapshots recorded yet.
+              </div>
+            ) : (
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={deploymentTrends} margin={{ top: 6, right: 8, left: -16, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
+                  <XAxis dataKey="week" tick={{ fontSize: 11, fill: axisColor }} axisLine={false} tickLine={false} />
+                  <YAxis
+                    domain={[0, 100]}
+                    tick={{ fontSize: 11, fill: axisColor }}
+                    axisLine={false}
+                    tickLine={false}
+                    tickFormatter={(v) => `${v}%`}
+                  />
+                  <Tooltip contentStyle={tooltipStyle} formatter={(value) => [`${value ?? 0}%`, '']} />
+                  <Area
+                    type="monotone"
+                    dataKey="compliant"
+                    name="Compliant"
+                    stroke="#0284C7"
+                    strokeWidth={2}
+                    fill="#0284C7"
+                    fillOpacity={darkMode ? 0.16 : 0.1}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="upToDate"
+                    name="Up to Date"
+                    stroke="#16A34A"
+                    strokeWidth={2}
+                    fill="#16A34A"
+                    fillOpacity={darkMode ? 0.1 : 0.06}
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            )}
           </div>
         </section>
 

@@ -1,5 +1,7 @@
 import crypto from 'crypto';
 import express, { type Request, type Response } from 'express';
+import { isStrictNoMockFallback } from '../config/envValidation.ts';
+import { isSameEntraGroupTarget } from '../data/mockIntuneStore.ts';
 import { verifyDatabaseHealth } from '../db/pool.ts';
 import { repository } from '../db/repository.ts';
 import {
@@ -547,15 +549,24 @@ apiRouter.post(
   requireAuth,
   requireRole(['Global Update Administrator', 'Intune Policy Operator']),
   async (req: AuthenticatedRequest, res: Response) => {
-    const job = await runGraphSync('Manual');
-    await appendAuditLog(req, {
-      action: 'Triggered Intune Device & Policy Sync',
-      targetType: 'System Setting',
-      targetName: job.id,
-      result: 'Success',
-      details: `Sync status: ${job.status}, devices: ${job.devicesSynced}, policies: ${job.policiesSynced}.`,
-    });
-    res.json({ job, sync: await getSyncStatusSummary(), meta: await buildMeta() });
+    try {
+      const job = await runGraphSync('Manual');
+      await appendAuditLog(req, {
+        action: 'Triggered Intune Device & Policy Sync',
+        targetType: 'System Setting',
+        targetName: job.id,
+        result: 'Success',
+        details: `Sync status: ${job.status}, devices: ${job.devicesSynced}, policies: ${job.policiesSynced}.`,
+      });
+      res.json({ job, sync: await getSyncStatusSummary(), meta: await buildMeta() });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to trigger Microsoft Graph sync.';
+      if (msg.toLowerCase().includes('already in progress')) {
+        res.status(409).json({ error: msg, code: 'SYNC_IN_PROGRESS' });
+        return;
+      }
+      res.status(500).json({ error: msg, code: 'SYNC_TRIGGER_FAILED' });
+    }
   }
 );
 
@@ -686,21 +697,24 @@ apiRouter.get('/dashboard/overview', requireAuth, async (_req: AuthenticatedRequ
     },
   ];
 
-  const deploymentTrends = [
-    { week: 'Oct 22', compliant: 78.4, upToDate: 74.2, failed: 7.1 },
-    { week: 'Oct 29', compliant: 82.1, upToDate: 79.0, failed: 6.4 },
-    { week: 'Nov 05', compliant: 86.5, upToDate: 84.3, failed: 4.8 },
-    { week: 'Nov 12', compliant: 71.2, upToDate: 66.8, failed: 8.2 },
-    { week: 'Nov 19', compliant: 85.7, upToDate: 82.1, failed: 5.4 },
-    { week: 'Nov 26', compliant: 91.0, upToDate: 89.3, failed: 3.6 },
-    { week: 'Dec 03', compliant: 92.8, upToDate: 91.4, failed: 3.1 },
-    {
-      week: 'Dec 10',
-      compliant: compliancePercentage,
-      upToDate: pct(upToDate),
-      failed: pct(failedUpdates),
-    },
-  ];
+  const recordedSnapshots = await repository.listComplianceTrendSnapshots(8);
+  const currentTrendPoint = {
+    week: new Date().toLocaleDateString('en-US', { month: 'short', day: '2-digit' }),
+    compliant: compliancePercentage,
+    upToDate: pct(upToDate),
+    failed: pct(failedUpdates),
+  };
+  const deploymentTrends =
+    recordedSnapshots.length > 0
+      ? recordedSnapshots.map((s) => ({
+          week: s.week,
+          compliant: s.compliant,
+          upToDate: s.upToDate,
+          failed: s.failed,
+        }))
+      : totalDevices > 0
+        ? [currentTrendPoint]
+        : [];
 
   const activeAlertsCount = notifications.filter((n) => !n.acknowledged).length;
 
@@ -1037,6 +1051,15 @@ apiRouter.patch(
   requireAuth,
   requireRole(['Global Update Administrator', 'Intune Policy Operator']),
   async (req: AuthenticatedRequest, res: Response) => {
+    if (isStrictNoMockFallback()) {
+      res.status(501).json({
+        error:
+          'Driver Update approval mutations via Microsoft Graph WUfB Deployment Service are disabled until catalog write integration is complete.',
+        code: 'DRIVER_UPDATES_DISABLED',
+      });
+      return;
+    }
+
     const drivers = await repository.listDriverPolicies();
     const policy: DriverUpdatePolicy | undefined = drivers.find((d) => d.id === req.params.id);
     if (!policy) {
@@ -1091,14 +1114,29 @@ apiRouter.post(
     const parsed = parseBody(createChangeRequestSchema, req, res);
     if (!parsed) return;
 
+    if (parsed.changeType === 'Approve Driver Batch' && isStrictNoMockFallback()) {
+      res.status(501).json({
+        error:
+          'Driver Update batch approval via Microsoft Graph is disabled until catalog write integration is ready.',
+        code: 'DRIVER_UPDATES_DISABLED',
+      });
+      return;
+    }
+
     const [groups, featurePolicies, updateRings] = await Promise.all([
       repository.listDeploymentGroups(),
       repository.listFeaturePolicies(),
       repository.listUpdateRings(),
     ]);
 
-    const grp = groups.find((g) => g.tier === parsed.deploymentGroup);
+    const existingRing = parsed.targetPolicyId
+      ? updateRings.find((r) => r.id === parsed.targetPolicyId)
+      : undefined;
+    const grp = groups.find((g) =>
+      existingRing ? isSameEntraGroupTarget(g.entraGroupId, existingRing.assignedGroupId) : g.tier === parsed.deploymentGroup
+    );
     const affectedDevicesCount = grp?.deviceCount ?? 0;
+    const targetEntraGroupId = existingRing?.assignedGroupId ?? grp?.entraGroupId;
 
     let conflictDetected = false;
     let conflictSummary: string | undefined;
@@ -1108,17 +1146,13 @@ apiRouter.post(
       parsed.payload.featureUpdateDeferralDays > 0
     ) {
       const hasFeaturePolicy = featurePolicies.some(
-        (fp) => fp.status === 'Active' && fp.deploymentGroup === parsed.deploymentGroup
+        (fp) => fp.status === 'Active' && isSameEntraGroupTarget(fp.assignedGroupId, targetEntraGroupId)
       );
       if (hasFeaturePolicy) {
         conflictDetected = true;
-        conflictSummary = `Non-zero feature deferral (${parsed.payload.featureUpdateDeferralDays}d) overlaps with active WUfB DS Feature Policy on ${parsed.deploymentGroup}.`;
+        conflictSummary = `Non-zero feature deferral (${parsed.payload.featureUpdateDeferralDays}d) overlaps with active WUfB DS Feature Policy on Entra group ${targetEntraGroupId}.`;
       }
     }
-
-    const existingRing = parsed.targetPolicyId
-      ? updateRings.find((r) => r.id === parsed.targetPolicyId)
-      : undefined;
 
     const cr: PolicyChangeRequest = {
       id: `cr-${crypto.randomBytes(4).toString('hex')}`,
@@ -1282,8 +1316,9 @@ apiRouter.post(
       const updateRings = await repository.listUpdateRings();
       const targetRing = cr.targetPolicyId ? updateRings.find((r) => r.id === cr.targetPolicyId) : undefined;
 
+      let deployResult;
       try {
-        await executePolicyChangeOnGraph(cr, actorEmail, targetRing, false);
+        deployResult = await executePolicyChangeOnGraph(cr, actorEmail, targetRing, false);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Microsoft Graph policy deployment failed.';
         await appendAuditLog(req, {
@@ -1332,6 +1367,89 @@ apiRouter.post(
           changedBy: targetRing.modifiedBy,
           changeRequestId: cr.id,
         });
+      } else if (cr.changeType === 'Create Update Ring') {
+        const groups = await repository.listDeploymentGroups();
+        const grp = groups.find((g) => g.tier === cr.impact.targetGroup);
+        const createdRing: UpdateRingPolicy = {
+          id: deployResult.graphPolicyId || `ring-${crypto.randomBytes(4).toString('hex')}`,
+          name: cr.targetPolicyName,
+          description: String(cr.payload.description || 'Enterprise Windows Update ring'),
+          apiPlane: 'Intune WUfB Ring API',
+          deploymentGroup: cr.impact.targetGroup,
+          assignedGroupId:
+            typeof cr.payload.assignedGroupId === 'string' && cr.payload.assignedGroupId
+              ? cr.payload.assignedGroupId
+              : grp?.entraGroupId || 'aad-grp-002-production',
+          qualityUpdateDeferralDays: Number(cr.payload.qualityUpdateDeferralDays ?? 5),
+          featureUpdateDeferralDays: Number(cr.payload.featureUpdateDeferralDays ?? 0),
+          deadlineForQualityUpdatesDays: Number(cr.payload.deadlineForQualityUpdatesDays ?? 5),
+          deadlineForFeatureUpdatesDays: Number(cr.payload.deadlineForFeatureUpdatesDays ?? 14),
+          gracePeriodDays: Number(cr.payload.gracePeriodDays ?? 2),
+          autoRestartBehavior:
+            (cr.payload.autoRestartBehavior as UpdateRingPolicy['autoRestartBehavior']) ||
+            'Auto install and restart at maintenance time',
+          activeHoursStart: String(cr.payload.activeHoursStart || '08:00'),
+          activeHoursEnd: String(cr.payload.activeHoursEnd || '18:00'),
+          allowWindows11Upgrade: cr.payload.allowWindows11Upgrade !== false,
+          status: 'Active',
+          assignedDevices: grp?.deviceCount ?? 0,
+          complianceRate: grp?.compliancePercent ?? 100,
+          lastModified: new Date().toISOString(),
+          modifiedBy: actorEmail,
+        };
+        await repository.saveUpdateRing(createdRing);
+        await repository.addPolicyVersion({
+          policyId: createdRing.id,
+          policyName: createdRing.name,
+          snapshot: { ...createdRing },
+          changedBy: actorEmail,
+          changeRequestId: cr.id,
+        });
+      } else if (cr.changeType === 'Create Feature Policy') {
+        const groups = await repository.listDeploymentGroups();
+        const grp = groups.find((g) => g.tier === cr.impact.targetGroup);
+        await repository.saveFeaturePolicy({
+          id: deployResult.graphPolicyId || `feat-${crypto.randomBytes(4).toString('hex')}`,
+          name: cr.targetPolicyName,
+          description: String(cr.payload.description || ''),
+          apiPlane: 'WUfB Deployment Service (Graph)',
+          targetVersion: String(cr.payload.targetVersion || 'Windows 11, version 24H2'),
+          rolloutMode: (cr.payload.rolloutMode as FeatureUpdatePolicy['rolloutMode']) || 'Gradual Rollout',
+          offerStartDate: String(cr.payload.offerStartDate || new Date().toISOString().slice(0, 10)),
+          assignedGroupId: grp?.entraGroupId || 'aad-grp-002-production',
+          deploymentGroup: cr.impact.targetGroup,
+          status: 'Active',
+          succeededCount: 0,
+          inProgressCount: grp?.deviceCount ?? 0,
+          failedCount: 0,
+          lastModified: new Date().toISOString(),
+        });
+      } else if (cr.changeType === 'Create Quality Policy') {
+        const groups = await repository.listDeploymentGroups();
+        const grp = groups.find((g) => g.tier === cr.impact.targetGroup);
+        await repository.saveQualityPolicy({
+          id: deployResult.graphPolicyId || `qual-${crypto.randomBytes(4).toString('hex')}`,
+          name: cr.targetPolicyName,
+          description: String(cr.payload.description || ''),
+          apiPlane: cr.payload.expediteEnabled ? 'WUfB Deployment Service (Graph)' : 'Intune WUfB Ring API',
+          releaseId: String(cr.payload.releaseId || '2026.12 B'),
+          kbArticle: String(cr.payload.kbArticle || 'KB5053598'),
+          expediteEnabled: Boolean(cr.payload.expediteEnabled),
+          daysUntilForcedReboot: Number(cr.payload.daysUntilForcedReboot ?? 2),
+          assignedGroupId: grp?.entraGroupId || 'aad-grp-001-pilot',
+          deploymentGroup: cr.impact.targetGroup,
+          status: 'Active',
+          installedCount: 0,
+          pendingCount: grp?.deviceCount ?? 0,
+          failedCount: 0,
+          lastModified: new Date().toISOString(),
+        });
+      } else if (cr.changeType === 'Reassign Deployment Group') {
+        const deviceId = String(cr.payload.deviceId || '');
+        const targetGroupId = String(cr.payload.targetGroupId || '');
+        if (deviceId && targetGroupId) {
+          await repository.reassignDeviceGroup(deviceId, targetGroupId);
+        }
       }
 
       cr.status = 'Deployed';
@@ -1501,7 +1619,9 @@ apiRouter.get('/groups', requireAuth, async (_req: AuthenticatedRequest, res: Re
   ]);
   const groupsWithDevices = groups.map((group) => ({
     ...group,
-    devices: devices.filter((d) => d.deploymentGroupId === group.id || d.deploymentGroup === group.tier),
+    devices: devices.filter((d) =>
+      d.deploymentGroupId ? d.deploymentGroupId === group.id : d.deploymentGroup === group.tier
+    ),
   }));
   res.json({ groups: groupsWithDevices, meta });
 });

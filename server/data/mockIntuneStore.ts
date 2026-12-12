@@ -1253,8 +1253,8 @@ export function computeDeviceDistributionMetrics(
   devices: ManagedWindowsDevice[]
 ): DeploymentGroup[] {
   return groups.map((group) => {
-    const groupDevices = devices.filter(
-      (d) => d.deploymentGroupId === group.id || d.deploymentGroup === group.tier
+    const groupDevices = devices.filter((d) =>
+      d.deploymentGroupId ? d.deploymentGroupId === group.id : d.deploymentGroup === group.tier
     );
     const compliantCount = groupDevices.filter((d) => d.complianceStatus === 'Compliant').length;
     return {
@@ -1274,6 +1274,18 @@ export function computeDeviceDistributionMetrics(
   });
 }
 
+function normalizeEntraGroupId(id: string | undefined): string {
+  return (id || '').trim().toLowerCase();
+}
+
+export function isSameEntraGroupTarget(groupIdA: string | undefined, groupIdB: string | undefined): boolean {
+  const a = normalizeEntraGroupId(groupIdA);
+  const b = normalizeEntraGroupId(groupIdB);
+  if (!a || !b || a === 'unassigned' || b === 'unassigned') return false;
+  if (a === 'all-devices' || b === 'all-devices') return true;
+  return a === b;
+}
+
 export function detectConflictsOnPolicies(
   rings: UpdateRingPolicy[],
   featurePolicies: FeatureUpdatePolicy[],
@@ -1286,21 +1298,18 @@ export function detectConflictsOnPolicies(
   for (const ring of rings) {
     if (ring.status !== 'Active') continue;
     const matchingFeaturePolicies = featurePolicies.filter(
-      (fp) =>
-        fp.status === 'Active' &&
-        (fp.assignedGroupId === ring.assignedGroupId || fp.deploymentGroup === ring.deploymentGroup)
+      (fp) => fp.status === 'Active' && isSameEntraGroupTarget(fp.assignedGroupId, ring.assignedGroupId)
     );
     if (matchingFeaturePolicies.length > 0 && ring.featureUpdateDeferralDays > 0) {
-      const grp = groups.find(
-        (g) => g.entraGroupId === ring.assignedGroupId || g.tier === ring.deploymentGroup
-      );
+      const ringGroupNorm = normalizeEntraGroupId(ring.assignedGroupId);
+      const grp = groups.find((g) => normalizeEntraGroupId(g.entraGroupId) === ringGroupNorm);
       warnings.push({
         id: `conflict-${ring.id}`,
         severity: 'High',
         entraGroupId: ring.assignedGroupId,
         groupName: grp?.name ?? ring.assignedGroupId,
         conflictingPolicies: [ring.name, ...matchingFeaturePolicies.map((f) => f.name)],
-        recommendation: `Ring "${ring.name}" sets Feature Update Deferral to ${ring.featureUpdateDeferralDays} days while WUfB Deployment Service Feature Update Policy targets the same Entra ID group. Per Microsoft Intune guidance, set Ring Feature Deferral to 0 days to avoid overlapping API policy overrides.`,
+        recommendation: `Ring "${ring.name}" sets Feature Update Deferral to ${ring.featureUpdateDeferralDays} days while WUfB Deployment Service Feature Update Policy targets the same Entra ID group (${ring.assignedGroupId}). Per Microsoft Intune guidance, set Ring Feature Deferral to 0 days to avoid overlapping API policy overrides.`,
       });
     }
   }

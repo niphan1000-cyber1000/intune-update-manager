@@ -10,23 +10,33 @@ import type {
   QualityUpdatePolicy,
   UpdateRingPolicy,
 } from '../types.ts';
-import { graphClient } from './graphClient.ts';
+import { GraphApiError, graphClient } from './graphClient.ts';
 
 /**
- * Microsoft Graph Device & Policy Sync Worker
- * Normalizes Intune Device Management + WUfB Deployment Service objects,
- * deduplicates by canonical ID, persists snapshots into PostgreSQL, and supports scheduled background sync.
+ * Microsoft Graph Device & Policy Sync Worker (R1 Complete)
+ * - R1.1: Resolves real Entra ID group assignments (/deviceConfigurations/{id}/assignments + /groups/{id}/transitiveMembers)
+ * - R1.3: Incremental Delta Sync via /deviceManagement/managedDevices/delta + persisted @odata.deltaLink & @removed handling
+ * - R1.4: Eliminates placeholder values (no fake department/domain/ring/version defaults)
+ * - R1.6: Distributed lease lock (repository.acquireDistributedLock) preventing multi-instance concurrent sync
+ * - R1.7: Syncs read-only WUfB updatePolicies catalog state when permitted
  */
 
-let syncInFlight = false;
+const GRAPH_SYNC_LOCK_NAME = 'microsoft-graph-sync';
+const DEVICE_DELTA_RESOURCE_KEY = 'managedDevices';
+const DEVICE_DELTA_INITIAL_PATH =
+  "/deviceManagement/managedDevices/delta?$filter=operatingSystem eq 'Windows'&$select=id,azureADDeviceId,deviceName,userDisplayName,userPrincipalName,osVersion,operatingSystem,complianceState,lastSyncDateTime,isEncrypted,deviceCategoryDisplayName&$top=200";
+
 let schedulerTimer: ReturnType<typeof setInterval> | null = null;
 
 interface RawGraphDevice {
   id: string;
+  '@removed'?: { reason?: string };
   azureADDeviceId?: string;
   deviceName?: string;
   userDisplayName?: string;
   userPrincipalName?: string;
+  department?: string;
+  deviceCategoryDisplayName?: string;
   osVersion?: string;
   operatingSystem?: string;
   complianceState?: string;
@@ -51,10 +61,34 @@ interface RawGraphWufbRing {
   lastModifiedDateTime?: string;
 }
 
+interface RawGraphAssignment {
+  id?: string;
+  target?: {
+    '@odata.type'?: string;
+    groupId?: string;
+  };
+}
+
+interface RawGraphGroup {
+  id: string;
+  displayName?: string;
+  description?: string;
+  mail?: string;
+}
+
+interface RawGraphDirectoryDevice {
+  id: string;
+  deviceId?: string;
+  displayName?: string;
+}
+
 interface RawGraphWufbDeployment {
   id: string;
   createdDateTime?: string;
   lastModifiedDateTime?: string;
+  audience?: {
+    id?: string;
+  };
   content?: {
     applicableContent?: Array<{
       catalogEntry?: {
@@ -75,6 +109,30 @@ interface RawGraphWufbDeployment {
       isExpedited?: boolean;
     };
   };
+}
+
+interface RawGraphUpdatePolicy {
+  id: string;
+  createdDateTime?: string;
+  complianceChanges?: Array<{ id?: string; isRevoked?: boolean }>;
+  deploymentSettings?: {
+    schedule?: {
+      gradualRollout?: {
+        durationBetweenOffers?: string;
+      };
+    };
+    contentApplicability?: {
+      offerWhileRecommendedBy?: string[];
+    };
+  };
+}
+
+export interface ResolvedDeviceGroupMapping {
+  deploymentGroupId: string;
+  deploymentGroup: DeploymentGroupType;
+  entraGroupId: string;
+  ringName: string;
+  targetVersion?: string;
 }
 
 function deriveWindowsMetadata(osVersion?: string): {
@@ -127,15 +185,15 @@ function deriveWindowsMetadata(osVersion?: string): {
   };
 }
 
-function inferTierFromText(name?: string): { tier: DeploymentGroupType; groupId: string; ringName: string } {
+function inferTierFromText(name?: string): DeploymentGroupType {
   const lower = (name || '').toLowerCase();
   if (lower.includes('pilot') || lower.includes('canary') || lower.includes('early')) {
-    return { tier: 'Pilot', groupId: 'grp-pilot', ringName: name || 'Pilot Ring' };
+    return 'Pilot';
   }
   if (lower.includes('crit') || lower.includes('erp') || lower.includes('prod-locked') || lower.includes('scada')) {
-    return { tier: 'Critical Systems', groupId: 'grp-critical', ringName: name || 'Critical Systems Ring' };
+    return 'Critical Systems';
   }
-  return { tier: 'Production', groupId: 'grp-prod', ringName: name || 'Production Ring' };
+  return 'Production';
 }
 
 function mapGraphAutoMode(mode?: string): UpdateRingPolicy['autoRestartBehavior'] {
@@ -151,7 +209,11 @@ function mapGraphAutoMode(mode?: string): UpdateRingPolicy['autoRestartBehavior'
   }
 }
 
-export function normalizeGraphDevice(raw: RawGraphDevice, staleThresholdDays: number): ManagedWindowsDevice {
+export function normalizeGraphDevice(
+  raw: RawGraphDevice,
+  staleThresholdDays: number,
+  groupMapping?: ResolvedDeviceGroupMapping
+): ManagedWindowsDevice {
   const lastCheckIn = raw.lastSyncDateTime ? new Date(raw.lastSyncDateTime).toISOString() : new Date().toISOString();
   const daysSinceCheckIn = Math.max(
     0,
@@ -185,26 +247,28 @@ export function normalizeGraphDevice(raw: RawGraphDevice, staleThresholdDays: nu
     ? 'Exposed'
     : 'Critical';
 
+  const department = raw.department?.trim() || raw.deviceCategoryDisplayName?.trim() || 'Unassigned';
+
   return {
     id: raw.id,
     deviceId: raw.id,
     azureAdDeviceId: raw.azureADDeviceId || raw.id,
     deviceName: raw.deviceName || `WIN-${raw.id.slice(0, 8)}`,
-    assignedUser: raw.userDisplayName || 'Unassigned Device',
-    userPrincipalName: raw.userPrincipalName || 'unassigned@tenant.onmicrosoft.com',
-    department: 'Synced from Entra ID',
+    assignedUser: raw.userDisplayName?.trim() || 'Unassigned',
+    userPrincipalName: raw.userPrincipalName?.trim() || '',
+    department,
     windowsEdition: meta.edition,
     windowsVersion: meta.version,
     osBuild: meta.osBuild,
-    targetVersion: meta.version === '24H2' ? '24H2' : '24H2',
+    targetVersion: groupMapping?.targetVersion || meta.version,
     lastCheckIn,
     daysSinceCheckIn,
     updateStatus,
     complianceStatus,
     securityState,
-    deploymentGroupId: 'grp-prod',
-    deploymentGroup: 'Production',
-    ringName: 'Production Ring — General Fleet',
+    deploymentGroupId: groupMapping?.deploymentGroupId || '',
+    deploymentGroup: groupMapping?.deploymentGroup || 'Production',
+    ringName: groupMapping?.ringName || 'Unassigned',
     pendingUpdatesCount: updateStatus === 'Up to date' ? 0 : 1,
     bitLockerEncrypted: raw.isEncrypted ?? true,
     windows11Eligible: meta.win11Eligible,
@@ -212,15 +276,15 @@ export function normalizeGraphDevice(raw: RawGraphDevice, staleThresholdDays: nu
   };
 }
 
-export function normalizeGraphRing(raw: RawGraphWufbRing): UpdateRingPolicy {
-  const inferred = inferTierFromText(raw.displayName);
+export function normalizeGraphRing(raw: RawGraphWufbRing, assignedGroupId = 'unassigned'): UpdateRingPolicy {
+  const tier = inferTierFromText(raw.displayName);
   return {
     id: raw.id,
     name: raw.displayName || `Update Ring (${raw.id.slice(0, 8)})`,
     description: raw.description || 'Synchronized from Microsoft Intune WUfB configuration.',
     apiPlane: 'Intune WUfB Ring API',
-    deploymentGroup: inferred.tier,
-    assignedGroupId: `entra-${inferred.groupId}`,
+    deploymentGroup: tier,
+    assignedGroupId,
     qualityUpdateDeferralDays: raw.qualityUpdatesDeferralPeriodInDays ?? 5,
     featureUpdateDeferralDays: raw.featureUpdatesDeferralPeriodInDays ?? 0,
     deadlineForQualityUpdatesDays: raw.deadlineForQualityUpdatesInDays ?? 5,
@@ -238,10 +302,36 @@ export function normalizeGraphRing(raw: RawGraphWufbRing): UpdateRingPolicy {
   };
 }
 
+async function resolveRingAssignmentTarget(ringId: string): Promise<string> {
+  try {
+    const res = await graphClient.request<{ value?: RawGraphAssignment[] }>(
+      `/deviceManagement/deviceConfigurations/${encodeURIComponent(ringId)}/assignments`
+    );
+    const items = Array.isArray(res.value) ? res.value : [];
+    const groupTarget = items.find(
+      (a) =>
+        a.target?.['@odata.type']?.toLowerCase().includes('groupassignmenttarget') &&
+        !a.target?.['@odata.type']?.toLowerCase().includes('exclusion') &&
+        a.target?.groupId
+    );
+    if (groupTarget?.target?.groupId) return groupTarget.target.groupId;
+
+    const allDevices = items.find((a) =>
+      a.target?.['@odata.type']?.toLowerCase().includes('alldevicesassignmenttarget')
+    );
+    if (allDevices) return 'all-devices';
+  } catch {
+    // Non-fatal if policy has no readable assignments
+  }
+  return 'unassigned';
+}
+
 export async function runGraphSync(
   syncType: GraphSyncJob['syncType'] = 'Manual'
 ): Promise<GraphSyncJob> {
-  if (syncInFlight) {
+  const lockOwnerId = `${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+  const acquired = await repository.acquireDistributedLock(GRAPH_SYNC_LOCK_NAME, lockOwnerId, 600);
+  if (!acquired) {
     throw new Error('A Microsoft Graph synchronization job is already in progress.');
   }
 
@@ -250,51 +340,50 @@ export async function runGraphSync(
   const requestedMode = (process.env.INTUNE_DATA_SOURCE || 'mock').toLowerCase();
   const isProd = (process.env.NODE_ENV || '').toLowerCase() === 'production';
 
-  if (requestedMode === 'graph' || isProd) {
-    if (!graphClient.isEntraConfigured()) {
-      const failedJob: GraphSyncJob = {
+  try {
+    if (requestedMode === 'graph' || isProd) {
+      if (!graphClient.isEntraConfigured()) {
+        const failedJob: GraphSyncJob = {
+          id: jobId,
+          syncType,
+          status: 'Failed',
+          startedAt,
+          completedAt: new Date().toISOString(),
+          devicesSynced: 0,
+          policiesSynced: 0,
+          pagesFetched: 0,
+          errorMessage: 'Microsoft Entra ID credentials are not configured for Live Graph synchronization.',
+        };
+        graphClient.setSyncingState(false);
+        await repository.recordSyncJob(failedJob);
+        await repository.recordSystemEvent('error', 'graph-sync', failedJob.errorMessage!, { jobId, syncType });
+        return failedJob;
+      }
+    } else {
+      const [devices, rings, features, qualities, drivers] = await Promise.all([
+        repository.listDevices(),
+        repository.listUpdateRings(),
+        repository.listFeaturePolicies(),
+        repository.listQualityPolicies(),
+        repository.listDriverPolicies(),
+      ]);
+      const skippedJob: GraphSyncJob = {
         id: jobId,
         syncType,
-        status: 'Failed',
+        status: 'Skipped (Mock Mode)',
         startedAt,
         completedAt: new Date().toISOString(),
-        devicesSynced: 0,
-        policiesSynced: 0,
-        pagesFetched: 0,
-        errorMessage: 'Microsoft Entra ID credentials are not configured for Live Graph synchronization.',
+        devicesSynced: devices.length,
+        policiesSynced: rings.length + features.length + qualities.length + drivers.length,
+        pagesFetched: 1,
       };
-      graphClient.setSyncingState(false);
-      await repository.recordSyncJob(failedJob);
-      await repository.recordSystemEvent('error', 'graph-sync', failedJob.errorMessage!, { jobId, syncType });
-      return failedJob;
+      graphClient.setSyncingState(false, skippedJob.completedAt);
+      await repository.recordSyncJob(skippedJob);
+      return skippedJob;
     }
-  } else {
-    const [devices, rings, features, qualities, drivers] = await Promise.all([
-      repository.listDevices(),
-      repository.listUpdateRings(),
-      repository.listFeaturePolicies(),
-      repository.listQualityPolicies(),
-      repository.listDriverPolicies(),
-    ]);
-    const skippedJob: GraphSyncJob = {
-      id: jobId,
-      syncType,
-      status: 'Skipped (Mock Mode)',
-      startedAt,
-      completedAt: new Date().toISOString(),
-      devicesSynced: devices.length,
-      policiesSynced: rings.length + features.length + qualities.length + drivers.length,
-      pagesFetched: 1,
-    };
-    graphClient.setSyncingState(false, skippedJob.completedAt);
-    await repository.recordSyncJob(skippedJob);
-    return skippedJob;
-  }
 
-  syncInFlight = true;
-  graphClient.setSyncingState(true);
+    graphClient.setSyncingState(true);
 
-  try {
     const healthy = await graphClient.probeConnectivity();
     if (!healthy) {
       throw new Error('Microsoft Graph connectivity probe failed before sync.');
@@ -302,35 +391,114 @@ export async function runGraphSync(
 
     const settings = await repository.getSystemSettings();
 
-    const deviceResult = await graphClient.fetchAllPages<RawGraphDevice>(
-      "/deviceManagement/managedDevices?$filter=operatingSystem eq 'Windows'&$select=id,azureADDeviceId,deviceName,userDisplayName,userPrincipalName,osVersion,operatingSystem,complianceState,lastSyncDateTime,isEncrypted&$top=200"
-    );
+    // R1.3: Execute Delta Sync when saved deltaLink exists, with HTTP 410 resync fallback
+    let savedDeltaLink =
+      syncType === 'Initial Full' ? null : await repository.getSyncDeltaLink(DEVICE_DELTA_RESOURCE_KEY);
+    let isDeltaExecution = Boolean(savedDeltaLink);
+    let deviceDelta: {
+      items: RawGraphDevice[];
+      removedIds: string[];
+      deltaLink: string | null;
+      pagesFetched: number;
+    };
+
+    try {
+      deviceDelta = await graphClient.fetchDeltaPages<RawGraphDevice>(
+        savedDeltaLink || DEVICE_DELTA_INITIAL_PATH
+      );
+    } catch (deltaErr) {
+      if (deltaErr instanceof GraphApiError && deltaErr.status === 410 && savedDeltaLink) {
+        await repository.setSyncDeltaLink(DEVICE_DELTA_RESOURCE_KEY, null);
+        savedDeltaLink = null;
+        isDeltaExecution = false;
+        deviceDelta = await graphClient.fetchDeltaPages<RawGraphDevice>(DEVICE_DELTA_INITIAL_PATH);
+      } else {
+        throw deltaErr;
+      }
+    }
 
     const ringResult = await graphClient.fetchAllPages<RawGraphWufbRing>(
       "/deviceManagement/deviceConfigurations?$filter=isof('microsoft.graph.windowsUpdateForBusinessConfiguration')"
     );
+    let totalPages = deviceDelta.pagesFetched + ringResult.pagesFetched;
 
-    // Deduplicate and normalize Intune devices
-    const dedupedDeviceMap = new Map<string, ManagedWindowsDevice>();
-    for (const rawDev of deviceResult.items) {
-      if (!rawDev.id) continue;
-      dedupedDeviceMap.set(rawDev.id, normalizeGraphDevice(rawDev, settings.staleDeviceThresholdDays));
-    }
-    const normalizedDevices = Array.from(dedupedDeviceMap.values());
-
-    // Deduplicate and normalize WUfB rings
+    // R1.1: Resolve real Entra ID group assignments for each WUfB ring
     const dedupedRingMap = new Map<string, UpdateRingPolicy>();
+    const groupIdToRing = new Map<string, UpdateRingPolicy>();
     for (const rawRing of ringResult.items) {
       if (!rawRing.id) continue;
-      dedupedRingMap.set(rawRing.id, normalizeGraphRing(rawRing));
+      const targetGroupId = await resolveRingAssignmentTarget(rawRing.id);
+      const ring = normalizeGraphRing(rawRing, targetGroupId);
+      dedupedRingMap.set(rawRing.id, ring);
+      if (targetGroupId !== 'unassigned' && targetGroupId !== 'all-devices') {
+        groupIdToRing.set(targetGroupId.toLowerCase(), ring);
+      }
     }
     const normalizedRings = Array.from(dedupedRingMap.values());
 
-    // Best-effort WUfB Deployment Service plane (Feature & Quality deployments)
-    let totalPages = deviceResult.pagesFetched + ringResult.pagesFetched;
+    // Fetch Entra Group metadata + device memberships
+    const syncedGroups: DeploymentGroup[] = [];
+    const azureDeviceToGroupMapping = new Map<string, ResolvedDeviceGroupMapping>();
+    let allDevicesFallbackRing: UpdateRingPolicy | undefined = normalizedRings.find(
+      (r) => r.assignedGroupId === 'all-devices'
+    );
+
+    for (const [groupKey, ring] of groupIdToRing.entries()) {
+      const entraGroupId = ring.assignedGroupId;
+      let groupMeta: RawGraphGroup = { id: entraGroupId, displayName: ring.name };
+      try {
+        groupMeta = await graphClient.request<RawGraphGroup>(
+          `/groups/${encodeURIComponent(entraGroupId)}?$select=id,displayName,description,mail`
+        );
+      } catch {
+        // Group.Read.All may be scoped; fall back to ring title cleanly
+      }
+
+      const grpRecord: DeploymentGroup = {
+        id: `grp-${entraGroupId}`,
+        entraGroupId,
+        name: groupMeta.displayName || ring.name,
+        tier: ring.deploymentGroup,
+        description: groupMeta.description || `Entra ID group targeted by ${ring.name}`,
+        ringId: ring.id,
+        ringName: ring.name,
+        deviceCount: 0,
+        upToDateCount: 0,
+        pendingCount: 0,
+        failedCount: 0,
+        compliancePercent: 100,
+        maintenanceWindow: 'Configured in Intune Ring',
+        ownerEmail: groupMeta.mail || '',
+      };
+      syncedGroups.push(grpRecord);
+
+      try {
+        const members = await graphClient.fetchAllPages<RawGraphDirectoryDevice>(
+          `/groups/${encodeURIComponent(entraGroupId)}/transitiveMembers/microsoft.graph.device?$select=id,deviceId,displayName`,
+          10
+        );
+        totalPages += members.pagesFetched;
+        for (const mem of members.items) {
+          const mapping: ResolvedDeviceGroupMapping = {
+            deploymentGroupId: grpRecord.id,
+            deploymentGroup: grpRecord.tier,
+            entraGroupId,
+            ringName: ring.name,
+          };
+          if (mem.deviceId) azureDeviceToGroupMapping.set(mem.deviceId.toLowerCase(), mapping);
+          if (mem.id) azureDeviceToGroupMapping.set(mem.id.toLowerCase(), mapping);
+        }
+      } catch {
+        // Non-fatal if transitiveMembers is unavailable
+      }
+      void groupKey;
+    }
+
+    // Best-effort WUfB Deployment Service plane (Feature, Quality & Read-Only Update Policies)
     const syncedFeaturePolicies: FeatureUpdatePolicy[] = [];
     const syncedQualityPolicies: QualityUpdatePolicy[] = [];
     const syncedDriverPolicies: DriverUpdatePolicy[] = [];
+    const groupTargetVersionMap = new Map<string, string>();
 
     try {
       const wufbDeps = await graphClient.fetchAllPages<RawGraphWufbDeployment>(
@@ -341,6 +509,8 @@ export async function runGraphSync(
       for (const dep of wufbDeps.items) {
         const entry = dep.content?.applicableContent?.[0]?.catalogEntry;
         const catalogType = entry?.['@odata.type'] || '';
+        const audienceId = dep.audience?.id || 'unassigned';
+        const matchedGrp = syncedGroups.find((g) => g.entraGroupId.toLowerCase() === audienceId.toLowerCase());
         const isExpedite = Boolean(dep.settings?.expedite?.isExpedited) || catalogType.includes('qualityUpdate');
         if (isExpedite) {
           syncedQualityPolicies.push({
@@ -352,33 +522,62 @@ export async function runGraphSync(
             kbArticle: entry?.displayName?.match(/KB\d+/i)?.[0] || 'WUfB-Quality',
             expediteEnabled: Boolean(dep.settings?.expedite?.isExpedited),
             daysUntilForcedReboot: 2,
-            assignedGroupId: 'entra-grp-prod',
-            deploymentGroup: 'Production',
+            assignedGroupId: audienceId,
+            deploymentGroup: matchedGrp?.tier || 'Production',
             status: 'Active',
             installedCount: 0,
-            pendingCount: normalizedDevices.length,
+            pendingCount: 0,
             failedCount: 0,
             lastModified: dep.lastModifiedDateTime || dep.createdDateTime || new Date().toISOString(),
           });
         } else {
+          const targetVer = entry?.version || 'Unassigned';
+          if (audienceId !== 'unassigned' && targetVer !== 'Unassigned') {
+            groupTargetVersionMap.set(audienceId.toLowerCase(), targetVer);
+          }
           syncedFeaturePolicies.push({
             id: dep.id,
             name: entry?.displayName || `WUfB Feature Deployment ${dep.id.slice(0, 8)}`,
             description: 'Synchronized from Windows Update for Business Deployment Service.',
             apiPlane: 'WUfB Deployment Service (Graph)',
-            targetVersion: entry?.version || 'Windows 11, version 24H2',
+            targetVersion: targetVer,
             rolloutMode: dep.settings?.rollout ? 'Gradual Rollout' : 'Immediate',
             offerStartDate: dep.settings?.rollout?.startDateTime?.slice(0, 10) || new Date().toISOString().slice(0, 10),
             devicesPerOffer: dep.settings?.rollout?.devicesPerOffer,
-            assignedGroupId: 'entra-grp-prod',
-            deploymentGroup: 'Production',
+            assignedGroupId: audienceId,
+            deploymentGroup: matchedGrp?.tier || 'Production',
             status: 'Active',
             succeededCount: 0,
-            inProgressCount: normalizedDevices.length,
+            inProgressCount: 0,
             failedCount: 0,
             lastModified: dep.lastModifiedDateTime || dep.createdDateTime || new Date().toISOString(),
           });
         }
+      }
+
+      // R1.7: Read-only sync of WUfB driver/update policies
+      const updatePolicies = await graphClient.fetchAllPages<RawGraphUpdatePolicy>(
+        '/admin/windows/updates/updatePolicies',
+        5
+      );
+      totalPages += updatePolicies.pagesFetched;
+      for (const up of updatePolicies.items) {
+        const isAuto = Boolean(up.deploymentSettings?.contentApplicability?.offerWhileRecommendedBy?.length);
+        const approvedCount = (up.complianceChanges ?? []).filter((c) => !c.isRevoked).length;
+        syncedDriverPolicies.push({
+          id: up.id,
+          name: `WUfB Update Policy ${up.id.slice(0, 8)}`,
+          description: 'Read-only driver policy synchronized from Windows Update for Business DS (mutations disabled until catalog write integration).',
+          apiPlane: 'WUfB Deployment Service (Graph)',
+          approvalMethod: isAuto ? 'Automatic' : 'Manual Review',
+          deferralDays: 7,
+          assignedGroupId: 'unassigned',
+          deploymentGroup: 'Production',
+          approvedDriversCount: approvedCount,
+          pendingReviewCount: 0,
+          status: 'Active',
+          lastModified: up.createdDateTime || new Date().toISOString(),
+        });
       }
     } catch (wufbErr) {
       await repository.recordSystemEvent(
@@ -389,37 +588,58 @@ export async function runGraphSync(
       );
     }
 
-    // Canonical deployment groups aligned with synced rings when DB is initially empty
-    const existingGroups = await repository.listDeploymentGroups();
-    const defaultGroups: DeploymentGroup[] =
-      existingGroups.length > 0
-        ? existingGroups
-        : [
-            {
-              id: 'grp-prod',
-              entraGroupId: 'entra-grp-prod',
-              name: 'Entra-Intune-Production',
-              tier: 'Production',
-              description: 'Production endpoints synchronized from Microsoft Intune.',
-              ringId: normalizedRings[0]?.id ?? 'ring-prod',
-              ringName: normalizedRings[0]?.name ?? 'Production Ring',
-              deviceCount: normalizedDevices.length,
-              upToDateCount: 0,
-              pendingCount: 0,
-              failedCount: 0,
-              compliancePercent: 100,
-              maintenanceWindow: 'Configured in Intune Ring',
-              ownerEmail: 'intune-admins@tenant.onmicrosoft.com',
-            },
-          ];
+    // Deduplicate and normalize Intune devices with real Entra group + target version resolution
+    const dedupedDeviceMap = new Map<string, ManagedWindowsDevice>();
+    for (const rawDev of deviceDelta.items) {
+      if (!rawDev.id || rawDev['@removed']) continue;
+      const aadIdLower = (rawDev.azureADDeviceId || '').toLowerCase();
+      let mapping = aadIdLower ? azureDeviceToGroupMapping.get(aadIdLower) : undefined;
+      if (!mapping && allDevicesFallbackRing) {
+        mapping = {
+          deploymentGroupId: syncedGroups[0]?.id || '',
+          deploymentGroup: allDevicesFallbackRing.deploymentGroup,
+          entraGroupId: 'all-devices',
+          ringName: allDevicesFallbackRing.name,
+        };
+      }
+      if (mapping) {
+        mapping = {
+          ...mapping,
+          targetVersion: groupTargetVersionMap.get(mapping.entraGroupId.toLowerCase()),
+        };
+      }
+      dedupedDeviceMap.set(
+        rawDev.id,
+        normalizeGraphDevice(rawDev, settings.staleDeviceThresholdDays, mapping)
+      );
+    }
+    const normalizedDevices = Array.from(dedupedDeviceMap.values());
 
     await repository.applySyncedGraphSnapshot({
       devices: normalizedDevices,
+      removedDeviceIds: deviceDelta.removedIds,
+      isDelta: isDeltaExecution,
       updateRings: normalizedRings,
       featurePolicies: syncedFeaturePolicies.length > 0 ? syncedFeaturePolicies : undefined,
       qualityPolicies: syncedQualityPolicies.length > 0 ? syncedQualityPolicies : undefined,
       driverPolicies: syncedDriverPolicies.length > 0 ? syncedDriverPolicies : undefined,
-      deploymentGroups: defaultGroups,
+      deploymentGroups: syncedGroups.length > 0 ? syncedGroups : undefined,
+    });
+
+    if (deviceDelta.deltaLink) {
+      await repository.setSyncDeltaLink(DEVICE_DELTA_RESOURCE_KEY, deviceDelta.deltaLink);
+    }
+
+    // R1.4: Persist real compliance snapshot point after sync
+    const allCurrentDevices = await repository.listDevices();
+    const total = allCurrentDevices.length;
+    const pct = (cnt: number) => (total > 0 ? Number(((cnt / total) * 100).toFixed(1)) : 0);
+    await repository.recordComplianceTrendSnapshot({
+      label: new Date().toLocaleDateString('en-US', { month: 'short', day: '2-digit' }),
+      compliant: pct(allCurrentDevices.filter((d) => d.complianceStatus === 'Compliant').length),
+      upToDate: pct(allCurrentDevices.filter((d) => d.updateStatus === 'Up to date').length),
+      failed: pct(allCurrentDevices.filter((d) => d.updateStatus === 'Failed').length),
+      totalDevices: total,
     });
 
     const completedAt = new Date().toISOString();
@@ -436,6 +656,8 @@ export async function runGraphSync(
         syncedQualityPolicies.length +
         syncedDriverPolicies.length,
       pagesFetched: totalPages,
+      removedCount: deviceDelta.removedIds.length,
+      deltaTokenSaved: Boolean(deviceDelta.deltaLink),
     };
 
     graphClient.setSyncingState(false, completedAt);
@@ -459,7 +681,7 @@ export async function runGraphSync(
     await repository.recordSystemEvent('error', 'graph-sync', msg, { jobId, syncType });
     return failedJob;
   } finally {
-    syncInFlight = false;
+    await repository.releaseDistributedLock(GRAPH_SYNC_LOCK_NAME, lockOwnerId).catch(() => undefined);
   }
 }
 
@@ -469,21 +691,16 @@ export function startSyncScheduler(): void {
   if (requestedMode !== 'graph' || !graphClient.isEntraConfigured()) return;
 
   const intervalMin = Math.max(1, Number(process.env.SYNC_INTERVAL_MINUTES || 15));
-  // Trigger initial full sync asynchronously without blocking server boot
   setTimeout(() => {
-    if (!syncInFlight) {
-      runGraphSync('Initial Full').catch((err) => {
-        console.error('[Initial Graph Sync Failed]', err instanceof Error ? err.message : err);
-      });
-    }
+    runGraphSync('Initial Full').catch((err) => {
+      console.error('[Initial Graph Sync Failed]', err instanceof Error ? err.message : err);
+    });
   }, 1500);
 
   schedulerTimer = setInterval(() => {
-    if (!syncInFlight) {
-      runGraphSync('Delta Incremental').catch((err) => {
-        console.error('[Scheduled Graph Sync Failed]', err instanceof Error ? err.message : err);
-      });
-    }
+    runGraphSync('Delta Incremental').catch((err) => {
+      console.error('[Scheduled Graph Sync Failed]', err instanceof Error ? err.message : err);
+    });
   }, intervalMin * 60 * 1000);
   if (typeof schedulerTimer.unref === 'function') {
     schedulerTimer.unref();
@@ -498,10 +715,13 @@ export function stopSyncScheduler(): void {
 }
 
 export async function getSyncStatusSummary() {
-  const jobs = await repository.listSyncJobs();
+  const [jobs, lockActive] = await Promise.all([
+    repository.listSyncJobs(),
+    repository.isDistributedLockActive(GRAPH_SYNC_LOCK_NAME).catch(() => false),
+  ]);
   const lastSuccess = jobs.find((j) => j.status === 'Succeeded' || j.status === 'Skipped (Mock Mode)');
   return {
-    syncInFlight,
+    syncInFlight: lockActive,
     lastSyncedAt: graphClient.getHealthSnapshot().lastSyncedAt || lastSuccess?.completedAt || null,
     recentJobs: jobs.slice(0, 10),
   };
