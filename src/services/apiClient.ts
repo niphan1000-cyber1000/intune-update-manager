@@ -5,9 +5,13 @@ import type {
   DeploymentGroup,
   DriverUpdatePolicy,
   FeatureUpdatePolicy,
+  GraphConnectionHealth,
+  GraphSyncJob,
   ManagedWindowsDevice,
   NotificationAlert,
+  PolicyChangeRequest,
   PolicyConflictWarning,
+  PolicyVersionRecord,
   QualityUpdatePolicy,
   RbacMember,
   SessionUser,
@@ -29,6 +33,9 @@ export function getAuthToken(): string | null {
 export interface ApiMeta {
   dataSource: DataSourceMode;
   readOnlyDemoMode: boolean;
+  storageMode: 'postgresql' | 'in-memory-preview';
+  demoModeAllowed: boolean;
+  lastSyncedAt: string | null;
   disclaimer: string;
   generatedAt: string;
 }
@@ -39,6 +46,13 @@ export interface ProfileSummary {
   email: string;
   role: AdminRole;
   department: string;
+}
+
+export interface AdminBootstrapStatus {
+  demoAllowed: boolean;
+  envPasscodeConfigured: boolean;
+  claimed: boolean;
+  entraSsoConfigured: boolean;
 }
 
 export interface DashboardOverviewResponse {
@@ -89,6 +103,8 @@ export interface PoliciesResponse {
   driverPolicies: DriverUpdatePolicy[];
   conflicts: PolicyConflictWarning[];
   groups: DeploymentGroup[];
+  changeRequests: PolicyChangeRequest[];
+  policyVersions: PolicyVersionRecord[];
   meta: ApiMeta;
 }
 
@@ -126,9 +142,11 @@ export interface SystemStatusResponse {
     requestedMode: string;
     entraConfigured: boolean;
     databaseConfigured: boolean;
+    storageMode: 'postgresql' | 'in-memory-preview';
     tenantIdMasked: string | null;
     clientIdMasked: string | null;
     graphBaseUrl: string;
+    connectionHealth: GraphConnectionHealth;
     requiredLeastPrivilegeScopes: Array<{
       scope: string;
       phase: string;
@@ -141,6 +159,11 @@ export interface SystemStatusResponse {
       apiPlane: string;
     }>;
     disclaimer: string;
+  };
+  sync: {
+    syncInFlight: boolean;
+    lastSyncedAt: string | null;
+    recentJobs: GraphSyncJob[];
   };
   settings: SystemSettings;
   meta: ApiMeta;
@@ -162,11 +185,12 @@ async function requestJson<T>(path: string, options: RequestInit = {}): Promise<
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
   }
+  headers.set('X-Requested-With', 'XMLHttpRequest');
   if (inMemoryAuthToken) {
     headers.set('Authorization', `Bearer ${inMemoryAuthToken}`);
   }
 
-  const response = await fetch(path, { ...options, headers });
+  const response = await fetch(path, { ...options, headers, credentials: 'same-origin' });
   const text = await response.text();
   let parsed: unknown = {};
   if (text) {
@@ -186,7 +210,15 @@ async function requestJson<T>(path: string, options: RequestInit = {}): Promise<
 }
 
 export const apiClient = {
-  async demoLogin(memberId?: string): Promise<{
+  async getSession(): Promise<{
+    user: SessionUser;
+    availableProfiles: ProfileSummary[];
+    meta: ApiMeta;
+  }> {
+    return requestJson('/api/auth/session');
+  },
+
+  async demoLogin(): Promise<{
     token: string;
     user: SessionUser;
     availableProfiles: ProfileSummary[];
@@ -199,7 +231,33 @@ export const apiClient = {
       meta: ApiMeta;
     }>('/api/auth/demo-login', {
       method: 'POST',
-      body: JSON.stringify({ memberId }),
+      body: JSON.stringify({}),
+    });
+    setAuthToken(data.token);
+    return data;
+  },
+
+  getAdminBootstrapStatus(): Promise<AdminBootstrapStatus> {
+    return requestJson('/api/auth/admin-bootstrap-status');
+  },
+
+  async claimSandboxAdmin(passcode: string): Promise<{ token: string; user: SessionUser; meta: ApiMeta }> {
+    const data = await requestJson<{ token: string; user: SessionUser; meta: ApiMeta }>('/api/auth/claim-admin', {
+      method: 'POST',
+      body: JSON.stringify({ passcode }),
+    });
+    setAuthToken(data.token);
+    return data;
+  },
+
+  async elevateSession(params: {
+    passcode: string;
+    targetRole?: AdminRole;
+    memberId?: string;
+  }): Promise<{ token: string; user: SessionUser; meta: ApiMeta }> {
+    const data = await requestJson<{ token: string; user: SessionUser; meta: ApiMeta }>('/api/auth/elevate', {
+      method: 'POST',
+      body: JSON.stringify(params),
     });
     setAuthToken(data.token);
     return data;
@@ -274,6 +332,42 @@ export const apiClient = {
     });
   },
 
+  createChangeRequest(payload: {
+    title: string;
+    changeType: PolicyChangeRequest['changeType'];
+    targetPolicyId?: string;
+    targetPolicyName: string;
+    deploymentGroup: 'Pilot' | 'Production' | 'Critical Systems';
+    payload: Record<string, unknown>;
+  }) {
+    return requestJson<{ changeRequest: PolicyChangeRequest; meta: ApiMeta }>('/api/change-requests', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  approveChangeRequest(id: string, decision: 'Approved' | 'Rejected', notes?: string, dualControlOverride?: boolean) {
+    return requestJson(`/api/change-requests/${encodeURIComponent(id)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ decision, notes, dualControlOverride }),
+    });
+  },
+
+  deployChangeRequest(id: string, idempotencyKey: string) {
+    return requestJson(`/api/change-requests/${encodeURIComponent(id)}/deploy`, {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify({ confirmed: true }),
+    });
+  },
+
+  rollbackChangeRequest(id: string) {
+    return requestJson(`/api/change-requests/${encodeURIComponent(id)}/rollback`, {
+      method: 'POST',
+      body: JSON.stringify({ confirmed: true }),
+    });
+  },
+
   getGroups(): Promise<{
     groups: Array<DeploymentGroup & { devices: ManagedWindowsDevice[] }>;
     meta: ApiMeta;
@@ -309,7 +403,7 @@ export const apiClient = {
     }
     const response = await fetch(
       `/api/reports/export?type=${encodeURIComponent(type)}&format=${encodeURIComponent(format)}`,
-      { headers }
+      { headers, credentials: 'same-origin' }
     );
     if (!response.ok) {
       throw new ApiError('Report export failed.', response.status);
@@ -359,6 +453,20 @@ export const apiClient = {
 
   getSystemStatus(): Promise<SystemStatusResponse> {
     return requestJson('/api/system/status');
+  },
+
+  probeGraphConnectivity() {
+    return requestJson<{ connected: boolean; graph: SystemStatusResponse['graph']; meta: ApiMeta }>(
+      '/api/system/probe-graph',
+      { method: 'POST', body: JSON.stringify({}) }
+    );
+  },
+
+  triggerSync() {
+    return requestJson<{ job: GraphSyncJob; sync: SystemStatusResponse['sync']; meta: ApiMeta }>(
+      '/api/sync/trigger',
+      { method: 'POST', body: JSON.stringify({}) }
+    );
   },
 
   updateSystemSettings(payload: Partial<SystemSettings>): Promise<{ settings: SystemSettings; meta: ApiMeta }> {

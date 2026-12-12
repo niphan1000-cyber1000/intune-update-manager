@@ -1248,40 +1248,52 @@ export const mockStore: MockIntuneState = {
   },
 };
 
-export function recomputeDerivedMetrics(): void {
-  for (const group of mockStore.deploymentGroups) {
-    const groupDevices = mockStore.devices.filter((d) => d.deploymentGroupId === group.id);
-    group.deviceCount = groupDevices.length;
-    group.upToDateCount = groupDevices.filter((d) => d.updateStatus === 'Up to date').length;
-    group.failedCount = groupDevices.filter((d) => d.updateStatus === 'Failed').length;
-    group.pendingCount = groupDevices.filter(
-      (d) => d.updateStatus === 'Downloading' || d.updateStatus === 'Pending install' || d.updateStatus === 'Pending restart'
-    ).length;
+export function computeDeviceDistributionMetrics(
+  groups: DeploymentGroup[],
+  devices: ManagedWindowsDevice[]
+): DeploymentGroup[] {
+  return groups.map((group) => {
+    const groupDevices = devices.filter(
+      (d) => d.deploymentGroupId === group.id || d.deploymentGroup === group.tier
+    );
     const compliantCount = groupDevices.filter((d) => d.complianceStatus === 'Compliant').length;
-    group.compliancePercent =
-      groupDevices.length > 0 ? Number(((compliantCount / groupDevices.length) * 100).toFixed(1)) : 100;
-  }
-
-  for (const ring of mockStore.updateRings) {
-    const matchingGroup = mockStore.deploymentGroups.find((g) => g.entraGroupId === ring.assignedGroupId);
-    if (matchingGroup) {
-      ring.assignedDevices = matchingGroup.deviceCount;
-      ring.complianceRate = matchingGroup.compliancePercent;
-    }
-  }
+    return {
+      ...group,
+      deviceCount: groupDevices.length,
+      upToDateCount: groupDevices.filter((d) => d.updateStatus === 'Up to date').length,
+      failedCount: groupDevices.filter((d) => d.updateStatus === 'Failed').length,
+      pendingCount: groupDevices.filter(
+        (d) =>
+          d.updateStatus === 'Downloading' ||
+          d.updateStatus === 'Pending install' ||
+          d.updateStatus === 'Pending restart'
+      ).length,
+      compliancePercent:
+        groupDevices.length > 0 ? Number(((compliantCount / groupDevices.length) * 100).toFixed(1)) : 100,
+    };
+  });
 }
 
-export function detectPolicyConflicts(): PolicyConflictWarning[] {
+export function detectConflictsOnPolicies(
+  rings: UpdateRingPolicy[],
+  featurePolicies: FeatureUpdatePolicy[],
+  groups: DeploymentGroup[],
+  enabled = true
+): PolicyConflictWarning[] {
   const warnings: PolicyConflictWarning[] = [];
-  if (!mockStore.settings.autoDetectApiOverlap) return warnings;
+  if (!enabled) return warnings;
 
-  for (const ring of mockStore.updateRings) {
+  for (const ring of rings) {
     if (ring.status !== 'Active') continue;
-    const matchingFeaturePolicies = mockStore.featurePolicies.filter(
-      (fp) => fp.status === 'Active' && fp.assignedGroupId === ring.assignedGroupId
+    const matchingFeaturePolicies = featurePolicies.filter(
+      (fp) =>
+        fp.status === 'Active' &&
+        (fp.assignedGroupId === ring.assignedGroupId || fp.deploymentGroup === ring.deploymentGroup)
     );
     if (matchingFeaturePolicies.length > 0 && ring.featureUpdateDeferralDays > 0) {
-      const grp = mockStore.deploymentGroups.find((g) => g.entraGroupId === ring.assignedGroupId);
+      const grp = groups.find(
+        (g) => g.entraGroupId === ring.assignedGroupId || g.tier === ring.deploymentGroup
+      );
       warnings.push({
         id: `conflict-${ring.id}`,
         severity: 'High',
@@ -1293,6 +1305,30 @@ export function detectPolicyConflicts(): PolicyConflictWarning[] {
     }
   }
   return warnings;
+}
+
+export function recomputeDerivedMetrics(): void {
+  mockStore.deploymentGroups = computeDeviceDistributionMetrics(
+    mockStore.deploymentGroups,
+    mockStore.devices
+  );
+
+  for (const ring of mockStore.updateRings) {
+    const matchingGroup = mockStore.deploymentGroups.find((g) => g.entraGroupId === ring.assignedGroupId);
+    if (matchingGroup) {
+      ring.assignedDevices = matchingGroup.deviceCount;
+      ring.complianceRate = matchingGroup.compliancePercent;
+    }
+  }
+}
+
+export function detectPolicyConflicts(): PolicyConflictWarning[] {
+  return detectConflictsOnPolicies(
+    mockStore.updateRings,
+    mockStore.featurePolicies,
+    mockStore.deploymentGroups,
+    mockStore.settings.autoDetectApiOverlap
+  );
 }
 
 recomputeDerivedMetrics();

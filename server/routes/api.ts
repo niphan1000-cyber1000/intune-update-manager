@@ -1,49 +1,84 @@
 import crypto from 'crypto';
 import express, { type Request, type Response } from 'express';
+import { verifyDatabaseHealth } from '../db/pool.ts';
+import { repository } from '../db/repository.ts';
 import {
-  detectPolicyConflicts,
-  mockStore,
-  recomputeDerivedMetrics,
-} from '../data/mockIntuneStore.ts';
-import {
-  createSessionForMember,
-  extractBearerToken,
+  clearSessionCookie,
+  createLeastPrivilegeDemoSession,
+  createSessionForUser,
+  extractSessionToken,
+  hashPasscode,
+  isDemoModeAllowed,
   requireAuth,
   requireRole,
-  revokeSession,
+  revokeSessionToken,
+  ROLE_SCOPES,
+  setSessionCookie,
+  verifyCsrfOnMutation,
+  verifyPasscodeHash,
+  verifyPlaintextSecretConstantTime,
   type AuthenticatedRequest,
 } from '../middleware/auth.ts';
+import {
+  acknowledgeNotificationSchema,
+  approveChangeRequestSchema,
+  claimAdminSchema,
+  createChangeRequestSchema,
+  createFeaturePolicySchema,
+  createQualityPolicySchema,
+  createRingSchema,
+  elevateSessionSchema,
+  reassignGroupSchema,
+  systemSettingsPatchSchema,
+  updateDriverPolicySchema,
+  updateRbacSchema,
+  updateRingSchema,
+} from '../schemas/validation.ts';
+import {
+  createEntraAuthorizeUrl,
+  exchangeAndVerifyEntraCallback,
+  isEntraSsoConfigured,
+} from '../services/entraAuth.ts';
+import { dispatchOperationalAlert } from '../services/alertDispatcher.ts';
 import { getGraphIntegrationStatus } from '../services/graphAdapter.ts';
+import { graphClient } from '../services/graphClient.ts';
+import { executePolicyChangeOnGraph } from '../services/graphDeployer.ts';
+import { getSyncStatusSummary, runGraphSync } from '../services/syncWorker.ts';
+import { getTelemetrySnapshot } from '../services/telemetry.ts';
 import { buildXlsxBuffer } from '../services/xlsxBuilder.ts';
 import type {
   AdminRole,
   AuditLogEntry,
-  DeploymentGroupType,
   DriverUpdatePolicy,
   FeatureUpdatePolicy,
+  PolicyChangeRequest,
   QualityUpdatePolicy,
+  SessionUser,
   UpdateRingPolicy,
 } from '../types.ts';
 
 export const apiRouter = express.Router();
 
-function getClientIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.length > 0) {
-    return fwd.split(',')[0].trim();
-  }
-  return req.ip || '127.0.0.1';
+// Enforce CSRF checks on all state-changing requests (inspects cookies/Origin directly)
+apiRouter.use(verifyCsrfOnMutation);
+
+function getTrustedClientIp(req: Request): string {
+  const ip = req.ip || req.socket?.remoteAddress || '127.0.0.1';
+  return ip.replace(/^::ffff:/, '');
 }
 
-function appendAuditLog(
+async function appendAuditLog(
   req: AuthenticatedRequest,
-  entry: Omit<AuditLogEntry, 'id' | 'timestamp' | 'actorName' | 'actorEmail' | 'actorRole' | 'sourceIp' | 'dataSource'>
-): AuditLogEntry {
+  entry: Omit<
+    AuditLogEntry,
+    'id' | 'timestamp' | 'actorName' | 'actorEmail' | 'actorRole' | 'sourceIp' | 'dataSource'
+  >
+): Promise<AuditLogEntry> {
   const graphStatus = getGraphIntegrationStatus();
   const actor = req.sessionUser ?? {
-    displayName: 'System',
-    email: 'system@contoso-th.com',
-    role: 'Global Update Administrator' as AdminRole,
+    displayName: 'Anonymous',
+    email: 'anonymous@unauthenticated',
+    role: 'Compliance Auditor' as AdminRole,
   };
 
   const log: AuditLogEntry = {
@@ -52,37 +87,48 @@ function appendAuditLog(
     actorName: actor.displayName,
     actorEmail: actor.email,
     actorRole: actor.role,
-    sourceIp: getClientIp(req),
+    sourceIp: getTrustedClientIp(req),
     dataSource: graphStatus.activeMode,
     ...entry,
   };
 
-  mockStore.auditLogs.unshift(log);
-  if (mockStore.auditLogs.length > 250) {
-    mockStore.auditLogs.pop();
-  }
+  await repository.appendAuditLog(log, req.correlationId);
   return log;
 }
 
-function buildMeta() {
+async function buildMeta() {
   const graphStatus = getGraphIntegrationStatus();
+  const [settings, syncSummary] = await Promise.all([
+    repository.getSystemSettings(),
+    getSyncStatusSummary(),
+  ]);
   return {
     dataSource: graphStatus.activeMode,
-    readOnlyDemoMode: mockStore.settings.readOnlyDemoMode,
+    readOnlyDemoMode: settings.readOnlyDemoMode,
+    storageMode: graphStatus.storageMode,
+    demoModeAllowed: isDemoModeAllowed(),
+    lastSyncedAt: syncSummary.lastSyncedAt,
     disclaimer: graphStatus.disclaimer,
     generatedAt: new Date().toISOString(),
   };
 }
 
-function enforceWriteSafeguards(
+function isLiveGraphModeRequested(): boolean {
+  return (process.env.INTUNE_DATA_SOURCE || 'mock').toLowerCase() === 'graph';
+}
+
+async function enforceWriteSafeguards(
   req: AuthenticatedRequest,
   res: Response,
   targetType: AuditLogEntry['targetType'],
   targetName: string,
-  actionLabel: string
-): boolean {
-  if (mockStore.settings.readOnlyDemoMode) {
-    appendAuditLog(req, {
+  actionLabel: string,
+  options?: { allowInLiveGraphGovernance?: boolean }
+): Promise<boolean> {
+  const settings = await repository.getSystemSettings();
+
+  if (settings.readOnlyDemoMode) {
+    await appendAuditLog(req, {
       action: actionLabel,
       targetType,
       targetName,
@@ -97,7 +143,24 @@ function enforceWriteSafeguards(
     return false;
   }
 
-  if (mockStore.settings.requireChangeConfirmation && req.body?.confirmed !== true) {
+  // In live Graph tenant mode, require direct policy edits to go through Change Request Governance
+  if (isLiveGraphModeRequested() && !options?.allowInLiveGraphGovernance) {
+    await appendAuditLog(req, {
+      action: actionLabel,
+      targetType,
+      targetName,
+      result: 'Denied (RBAC)',
+      details: 'Direct policy mutation blocked in live Graph mode; Change Request approval workflow is mandatory.',
+    });
+    res.status(403).json({
+      error:
+        'Direct policy edits are disabled in Live Graph mode. Submit a Change Request for dual-control approval and deployment.',
+      code: 'GOVERNANCE_REQUIRED',
+    });
+    return false;
+  }
+
+  if (settings.requireChangeConfirmation && req.body?.confirmed !== true) {
     res.status(400).json({
       error: 'Explicit administrative confirmation is required before applying policy modifications.',
       code: 'CONFIRMATION_REQUIRED',
@@ -108,78 +171,390 @@ function enforceWriteSafeguards(
   return true;
 }
 
+function parseBody<T>(
+  schema: {
+    safeParse: (d: unknown) => {
+      success: boolean;
+      data?: T;
+      error?: { issues: Array<{ path: PropertyKey[]; message: string }> };
+    };
+  },
+  req: Request,
+  res: Response
+): T | null {
+  const parsed = schema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    const firstIssue = parsed.error?.issues?.[0];
+    const msg = firstIssue
+      ? `${firstIssue.path.join('.') || 'input'}: ${firstIssue.message}`
+      : 'Invalid request payload.';
+    res.status(400).json({ error: msg, code: 'VALIDATION_ERROR' });
+    return null;
+  }
+  return parsed.data as T;
+}
+
 /* ===========================
-   AUTHENTICATION & SESSION
+   AUTHENTICATION & ENTRA SSO
    =========================== */
 
-apiRouter.post('/auth/demo-login', (req: Request, res: Response) => {
-  const requestedMemberId = typeof req.body?.memberId === 'string' ? req.body.memberId : 'usr-001';
-  const validMember = mockStore.rbacMembers.find((m) => m.id === requestedMemberId);
-  const memberId = validMember ? validMember.id : mockStore.rbacMembers[0].id;
-  const { token, user } = createSessionForMember(memberId);
+apiRouter.get('/auth/entra/login', async (_req: Request, res: Response) => {
+  if (!isEntraSsoConfigured()) {
+    res.status(501).json({
+      error:
+        'Microsoft Entra ID SSO is not configured on this server. Set AZURE_TENANT_ID, AZURE_CLIENT_ID, and AZURE_CLIENT_SECRET.',
+      code: 'ENTRA_NOT_CONFIGURED',
+    });
+    return;
+  }
+  try {
+    const url = await createEntraAuthorizeUrl();
+    res.redirect(url);
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to initiate Microsoft Entra ID authentication.',
+    });
+  }
+});
+
+apiRouter.get('/auth/entra/callback', async (req: Request, res: Response) => {
+  try {
+    const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
+    if (oauthError) {
+      await appendAuditLog(req as AuthenticatedRequest, {
+        action: 'Microsoft Entra ID Sign-In Returned Error',
+        targetType: 'Authentication',
+        targetName: 'Entra OIDC Callback',
+        result: 'Denied (RBAC)',
+        details: `Upstream OIDC error code: ${oauthError}`,
+      });
+      res.status(401).json({ error: `Microsoft Entra ID sign-in rejected (${oauthError}).` });
+      return;
+    }
+
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+    if (!code || !state) {
+      res.status(400).json({ error: 'Missing authorization code or state parameter.' });
+      return;
+    }
+
+    const identity = await exchangeAndVerifyEntraCallback(code, state);
+    const sessionUser: SessionUser = {
+      id: identity.oid,
+      displayName: identity.name,
+      email: identity.email,
+      role: identity.role,
+      tenantName: 'Microsoft Entra ID Single-Tenant',
+      tenantId: identity.tenantId,
+      authMode: 'entra-id-oauth',
+      scopes: ROLE_SCOPES[identity.role],
+    };
+
+    const { token } = await createSessionForUser(sessionUser);
+    setSessionCookie(res, token);
+
+    const authReq = req as AuthenticatedRequest;
+    authReq.sessionUser = sessionUser;
+    await appendAuditLog(authReq, {
+      action: 'Signed in via Microsoft Entra ID OIDC (PKCE)',
+      targetType: 'Authentication',
+      targetName: identity.email,
+      result: 'Success',
+      details: `Single-tenant OIDC token verified for tenant ${identity.tenantId} with role ${identity.role}.`,
+    });
+
+    res.redirect('/');
+  } catch (err) {
+    await appendAuditLog(req as AuthenticatedRequest, {
+      action: 'Failed Microsoft Entra ID Sign-In',
+      targetType: 'Authentication',
+      targetName: 'Entra OIDC Callback',
+      result: 'Denied (RBAC)',
+      details: err instanceof Error ? err.message : 'Token verification failed.',
+    });
+    res.status(401).json({
+      error: err instanceof Error ? err.message : 'Microsoft Entra ID authentication failed.',
+    });
+  }
+});
+
+apiRouter.post('/auth/demo-login', async (req: Request, res: Response) => {
+  if (!isDemoModeAllowed()) {
+    res.status(403).json({
+      error: 'Demo authentication is disabled in production and live Graph deployments. Sign in with Microsoft Entra ID SSO.',
+      code: 'DEMO_AUTH_DISABLED',
+    });
+    return;
+  }
+
+  const { token, user } = await createLeastPrivilegeDemoSession();
+  setSessionCookie(res, token);
 
   const authReq = req as AuthenticatedRequest;
   authReq.sessionUser = user;
-  appendAuditLog(authReq, {
-    action: 'Signed in (Phase 1 Entra ID Demo Session)',
+  const members = await repository.listRbacMembers();
+  await appendAuditLog(authReq, {
+    action: 'Signed in (Least-Privilege Preview Session)',
     targetType: 'Authentication',
     targetName: user.email,
     result: 'Success',
-    details: `Established least-privilege session with role ${user.role}.`,
+    details: 'Issued default Compliance Auditor session. Elevation requires server-side passcode verification.',
   });
 
   res.json({
     token,
     user,
-    availableProfiles: mockStore.rbacMembers.map((m) => ({
+    availableProfiles: members.map((m) => ({
       id: m.id,
       displayName: m.displayName,
       email: m.email,
       role: m.role,
       department: m.department,
     })),
-    meta: buildMeta(),
+    meta: await buildMeta(),
   });
 });
 
-apiRouter.get('/auth/session', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+apiRouter.get('/auth/admin-bootstrap-status', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  const demoAllowed = isDemoModeAllowed();
+  const envPasscodeSet = Boolean(process.env.DEMO_ADMIN_PASSCODE?.trim());
+  const claimedHash = await repository.getClaimedAdminHash();
+  res.json({
+    demoAllowed,
+    envPasscodeConfigured: envPasscodeSet,
+    claimed: Boolean(claimedHash),
+    entraSsoConfigured: isEntraSsoConfigured(),
+  });
+});
+
+apiRouter.post('/auth/claim-admin', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!isDemoModeAllowed()) {
+    res.status(403).json({ error: 'Sandbox admin claim is disabled in production.' });
+    return;
+  }
+  if (process.env.DEMO_ADMIN_PASSCODE?.trim()) {
+    res.status(409).json({ error: 'Server DEMO_ADMIN_PASSCODE is already configured via environment secrets.' });
+    return;
+  }
+
+  const data = parseBody(claimAdminSchema, req, res);
+  if (!data) return;
+
+  const hash = hashPasscode(data.passcode);
+  const created = await repository.setClaimedAdminHash(hash, req.sessionUser?.email || 'preview-admin');
+  if (!created) {
+    res.status(409).json({ error: 'Sandbox admin passcode has already been claimed.' });
+    return;
+  }
+
+  const members = await repository.listRbacMembers();
+  const adminMember = members.find((m) => m.role === 'Global Update Administrator') ?? members[0];
+  const elevatedUser: SessionUser = {
+    id: adminMember.id,
+    displayName: adminMember.displayName,
+    email: adminMember.email,
+    role: 'Global Update Administrator',
+    tenantName: 'Contoso Enterprise Thailand (Demo Tenant)',
+    tenantId: '4f29a812-demo-4b7c-9e10-contosoth001',
+    authMode: 'demo-session',
+    scopes: ROLE_SCOPES['Global Update Administrator'],
+  };
+
+  const { token } = await createSessionForUser(elevatedUser);
+  setSessionCookie(res, token);
+  if (req.sessionToken) await revokeSessionToken(req.sessionToken);
+
+  req.sessionUser = elevatedUser;
+  await appendAuditLog(req, {
+    action: 'Claimed Sandbox Administrator Passcode',
+    targetType: 'Authentication',
+    targetName: elevatedUser.email,
+    result: 'Success',
+    details: 'One-time scrypt passcode claim completed and session elevated to Global Update Administrator.',
+  });
+
+  res.json({ token, user: elevatedUser, meta: await buildMeta() });
+});
+
+apiRouter.post('/auth/elevate', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!isDemoModeAllowed()) {
+    res.status(403).json({ error: 'Demo elevation is disabled in production.' });
+    return;
+  }
+
+  const data = parseBody(elevateSessionSchema, req, res);
+  if (!data) return;
+
+  const envPasscode = process.env.DEMO_ADMIN_PASSCODE?.trim();
+  const claimedHash = await repository.getClaimedAdminHash();
+
+  let verified = false;
+  if (envPasscode) {
+    verified = verifyPlaintextSecretConstantTime(data.passcode, envPasscode);
+  } else if (claimedHash) {
+    verified = verifyPasscodeHash(data.passcode, claimedHash);
+  } else {
+    res.status(412).json({
+      error: 'No sandbox admin passcode has been claimed yet. Claim an initial sandbox admin passcode first.',
+      code: 'ADMIN_NOT_CLAIMED',
+    });
+    return;
+  }
+
+  if (!verified) {
+    await appendAuditLog(req, {
+      action: 'Failed Sandbox Admin Elevation',
+      targetType: 'Authentication',
+      targetName: req.sessionUser?.email || 'unknown',
+      result: 'Denied (RBAC)',
+      details: 'Invalid sandbox administrator passcode provided.',
+    });
+    res.status(403).json({ error: 'Invalid sandbox administrator passcode.' });
+    return;
+  }
+
+  const members = await repository.listRbacMembers();
+  const targetMember =
+    (data.memberId && members.find((m) => m.id === data.memberId)) ||
+    (data.targetRole && members.find((m) => m.role === data.targetRole)) ||
+    members[0];
+
+  const elevatedUser: SessionUser = {
+    id: targetMember.id,
+    displayName: targetMember.displayName,
+    email: targetMember.email,
+    role: targetMember.role,
+    tenantName: 'Contoso Enterprise Thailand (Demo Tenant)',
+    tenantId: '4f29a812-demo-4b7c-9e10-contosoth001',
+    authMode: 'demo-session',
+    scopes: ROLE_SCOPES[targetMember.role],
+  };
+
+  const { token } = await createSessionForUser(elevatedUser);
+  setSessionCookie(res, token);
+  if (req.sessionToken) await revokeSessionToken(req.sessionToken);
+
+  req.sessionUser = elevatedUser;
+  await appendAuditLog(req, {
+    action: `Elevated Preview Session (${elevatedUser.role})`,
+    targetType: 'Authentication',
+    targetName: elevatedUser.email,
+    result: 'Success',
+    details: `Verified sandbox passcode and switched persona to ${elevatedUser.displayName} (${elevatedUser.role}).`,
+  });
+
+  res.json({ token, user: elevatedUser, meta: await buildMeta() });
+});
+
+apiRouter.get('/auth/session', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const members = await repository.listRbacMembers();
   res.json({
     user: req.sessionUser,
-    availableProfiles: mockStore.rbacMembers.map((m) => ({
+    availableProfiles: members.map((m) => ({
       id: m.id,
       displayName: m.displayName,
       email: m.email,
       role: m.role,
       department: m.department,
     })),
-    meta: buildMeta(),
+    meta: await buildMeta(),
   });
 });
 
-apiRouter.post('/auth/logout', (req: Request, res: Response) => {
-  const token = extractBearerToken(req);
-  revokeSession(token);
+apiRouter.post('/auth/logout', async (req: Request, res: Response) => {
+  const { token } = extractSessionToken(req);
+  await revokeSessionToken(token);
+  clearSessionCookie(res);
   res.json({ ok: true });
 });
 
 /* ===========================
-   SYSTEM STATUS & SETTINGS
+   SYSTEM STATUS, SYNC & SETTINGS
    =========================== */
 
-apiRouter.get('/system/status', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
+apiRouter.get('/system/status', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  await verifyDatabaseHealth();
+  const [sync, settings, meta] = await Promise.all([
+    getSyncStatusSummary(),
+    repository.getSystemSettings(),
+    buildMeta(),
+  ]);
   res.json({
     graph: getGraphIntegrationStatus(),
-    settings: mockStore.settings,
-    meta: buildMeta(),
+    sync,
+    settings,
+    meta,
   });
 });
+
+apiRouter.get(
+  '/system/telemetry',
+  requireAuth,
+  requireRole(['Global Update Administrator', 'Intune Policy Operator']),
+  async (_req: AuthenticatedRequest, res: Response) => {
+    res.json({
+      telemetry: getTelemetrySnapshot(),
+      graphHealth: graphClient.getHealthSnapshot(),
+      meta: await buildMeta(),
+    });
+  }
+);
+
+apiRouter.post(
+  '/system/probe-graph',
+  requireAuth,
+  requireRole(['Global Update Administrator', 'Intune Policy Operator']),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const connected = await graphClient.probeConnectivity();
+    await appendAuditLog(req, {
+      action: 'Probed Microsoft Graph Connectivity',
+      targetType: 'System Setting',
+      targetName: 'Microsoft Graph API',
+      result: 'Success',
+      details: connected
+        ? 'Graph API connectivity probe succeeded.'
+        : `Graph probe did not connect (${graphClient.getHealthSnapshot().lastError || 'unconfigured'}).`,
+    });
+    res.json({
+      connected,
+      graph: getGraphIntegrationStatus(),
+      meta: await buildMeta(),
+    });
+  }
+);
+
+apiRouter.get('/sync/status', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  res.json({
+    sync: await getSyncStatusSummary(),
+    health: graphClient.getHealthSnapshot(),
+    meta: await buildMeta(),
+  });
+});
+
+apiRouter.post(
+  '/sync/trigger',
+  requireAuth,
+  requireRole(['Global Update Administrator', 'Intune Policy Operator']),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const job = await runGraphSync('Manual');
+    await appendAuditLog(req, {
+      action: 'Triggered Intune Device & Policy Sync',
+      targetType: 'System Setting',
+      targetName: job.id,
+      result: 'Success',
+      details: `Sync status: ${job.status}, devices: ${job.devicesSynced}, policies: ${job.policiesSynced}.`,
+    });
+    res.json({ job, sync: await getSyncStatusSummary(), meta: await buildMeta() });
+  }
+);
 
 apiRouter.patch(
   '/system/settings',
   requireAuth,
-  (req: AuthenticatedRequest, res: Response) => {
+  async (req: AuthenticatedRequest, res: Response) => {
     if (req.sessionUser?.role !== 'Global Update Administrator') {
-      appendAuditLog(req, {
+      await appendAuditLog(req, {
         action: 'Attempted System Settings Update',
         targetType: 'System Setting',
         targetName: 'Application Safeguards',
@@ -190,31 +565,35 @@ apiRouter.patch(
       return;
     }
 
-    const body = req.body ?? {};
-    const updates: string[] = [];
+    const body = parseBody(systemSettingsPatchSchema, req, res);
+    if (!body) return;
 
+    const patch: Partial<Awaited<ReturnType<typeof repository.getSystemSettings>>> = {};
+    const updates: string[] = [];
     if (typeof body.readOnlyDemoMode === 'boolean') {
-      mockStore.settings.readOnlyDemoMode = body.readOnlyDemoMode;
+      patch.readOnlyDemoMode = body.readOnlyDemoMode;
       updates.push(`readOnlyDemoMode=${body.readOnlyDemoMode}`);
     }
     if (typeof body.requireChangeConfirmation === 'boolean') {
-      mockStore.settings.requireChangeConfirmation = body.requireChangeConfirmation;
+      patch.requireChangeConfirmation = body.requireChangeConfirmation;
       updates.push(`requireChangeConfirmation=${body.requireChangeConfirmation}`);
     }
     if (typeof body.autoDetectApiOverlap === 'boolean') {
-      mockStore.settings.autoDetectApiOverlap = body.autoDetectApiOverlap;
+      patch.autoDetectApiOverlap = body.autoDetectApiOverlap;
       updates.push(`autoDetectApiOverlap=${body.autoDetectApiOverlap}`);
     }
-    if (typeof body.complianceSlaTargetPercent === 'number' && body.complianceSlaTargetPercent >= 50 && body.complianceSlaTargetPercent <= 100) {
-      mockStore.settings.complianceSlaTargetPercent = Math.round(body.complianceSlaTargetPercent);
-      updates.push(`complianceSlaTargetPercent=${mockStore.settings.complianceSlaTargetPercent}`);
+    if (typeof body.complianceSlaTargetPercent === 'number') {
+      patch.complianceSlaTargetPercent = body.complianceSlaTargetPercent;
+      updates.push(`complianceSlaTargetPercent=${body.complianceSlaTargetPercent}`);
     }
-    if (typeof body.staleDeviceThresholdDays === 'number' && body.staleDeviceThresholdDays >= 14 && body.staleDeviceThresholdDays <= 180) {
-      mockStore.settings.staleDeviceThresholdDays = Math.round(body.staleDeviceThresholdDays);
-      updates.push(`staleDeviceThresholdDays=${mockStore.settings.staleDeviceThresholdDays}`);
+    if (typeof body.staleDeviceThresholdDays === 'number') {
+      patch.staleDeviceThresholdDays = body.staleDeviceThresholdDays;
+      updates.push(`staleDeviceThresholdDays=${body.staleDeviceThresholdDays}`);
     }
 
-    appendAuditLog(req, {
+    const settings = await repository.updateSystemSettings(patch);
+
+    await appendAuditLog(req, {
       action: 'Updated System Settings',
       targetType: 'System Setting',
       targetName: 'Application Safeguards',
@@ -222,7 +601,7 @@ apiRouter.patch(
       details: updates.length > 0 ? `Modified: ${updates.join(', ')}` : 'No changes applied.',
     });
 
-    res.json({ settings: mockStore.settings, meta: buildMeta() });
+    res.json({ settings, meta: await buildMeta() });
   }
 );
 
@@ -230,9 +609,16 @@ apiRouter.patch(
    DASHBOARD OVERVIEW
    =========================== */
 
-apiRouter.get('/dashboard/overview', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
-  recomputeDerivedMetrics();
-  const devices = mockStore.devices;
+apiRouter.get('/dashboard/overview', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  const [devices, ringSummaries, policyConflicts, notifications, settings, meta] = await Promise.all([
+    repository.listDevices(),
+    repository.listDeploymentGroups(),
+    repository.detectPolicyConflicts(),
+    repository.listNotifications(),
+    repository.getSystemSettings(),
+    buildMeta(),
+  ]);
+
   const totalDevices = devices.length;
   const upToDate = devices.filter((d) => d.updateStatus === 'Up to date').length;
   const pendingUpdates = devices.filter(
@@ -247,7 +633,8 @@ apiRouter.get('/dashboard/overview', requireAuth, (_req: AuthenticatedRequest, r
   const compliancePercentage = totalDevices > 0 ? Number(((compliantDevices / totalDevices) * 100).toFixed(1)) : 0;
   const win11EligibleCount = devices.filter((d) => d.windowsEdition.startsWith('Windows 10') && d.windows11Eligible).length;
 
-  // Intune Admin Center "Security update status" breakdown
+  const pct = (cnt: number) => (totalDevices > 0 ? Number(((cnt / totalDevices) * 100).toFixed(1)) : 0);
+
   const securityBreakdown = [
     { key: 'Critical', count: devices.filter((d) => d.securityState === 'Critical').length, color: '#DC2626' },
     { key: 'Exposed', count: devices.filter((d) => d.securityState === 'Exposed').length, color: '#D97706' },
@@ -258,12 +645,8 @@ apiRouter.get('/dashboard/overview', requireAuth, (_req: AuthenticatedRequest, r
       count: devices.filter((d) => d.securityState === 'Not checked in 90+ days').length,
       color: '#94A3B8',
     },
-  ].map((item) => ({
-    ...item,
-    percent: totalDevices > 0 ? Number(((item.count / totalDevices) * 100).toFixed(1)) : 0,
-  }));
+  ].map((item) => ({ ...item, percent: pct(item.count) }));
 
-  // Windows Version Distribution
   const versionMap = new Map<string, number>();
   for (const d of devices) {
     const label = `${d.windowsEdition.startsWith('Windows 11') ? 'Win 11' : 'Win 10'} ${d.windowsVersion}`;
@@ -272,17 +655,27 @@ apiRouter.get('/dashboard/overview', requireAuth, (_req: AuthenticatedRequest, r
   const versionDistribution = Array.from(versionMap.entries()).map(([version, count]) => ({
     version,
     count,
-    percent: Number(((count / totalDevices) * 100).toFixed(1)),
+    percent: pct(count),
   }));
 
-  // Feature Update Readiness
   const featureCompliance = [
     { name: 'On Target Version', value: devices.filter((d) => d.windowsVersion === d.targetVersion).length, color: '#0284C7' },
-    { name: 'Upgrade In Progress', value: devices.filter((d) => d.windowsVersion !== d.targetVersion && d.updateStatus !== 'Failed' && d.updateStatus !== 'Stale (>90d)').length, color: '#D97706' },
-    { name: 'Blocked / Failed / Stale', value: devices.filter((d) => d.windowsVersion !== d.targetVersion && (d.updateStatus === 'Failed' || d.updateStatus === 'Stale (>90d)')).length, color: '#DC2626' },
+    {
+      name: 'Upgrade In Progress',
+      value: devices.filter(
+        (d) => d.windowsVersion !== d.targetVersion && d.updateStatus !== 'Failed' && d.updateStatus !== 'Stale (>90d)'
+      ).length,
+      color: '#D97706',
+    },
+    {
+      name: 'Blocked / Failed / Stale',
+      value: devices.filter(
+        (d) => d.windowsVersion !== d.targetVersion && (d.updateStatus === 'Failed' || d.updateStatus === 'Stale (>90d)')
+      ).length,
+      color: '#DC2626',
+    },
   ];
 
-  // 8-week deployment compliance trend
   const deploymentTrends = [
     { week: 'Oct 22', compliant: 78.4, upToDate: 74.2, failed: 7.1 },
     { week: 'Oct 29', compliant: 82.1, upToDate: 79.0, failed: 6.4 },
@@ -294,12 +687,12 @@ apiRouter.get('/dashboard/overview', requireAuth, (_req: AuthenticatedRequest, r
     {
       week: 'Dec 10',
       compliant: compliancePercentage,
-      upToDate: Number(((upToDate / totalDevices) * 100).toFixed(1)),
-      failed: Number(((failedUpdates / totalDevices) * 100).toFixed(1)),
+      upToDate: pct(upToDate),
+      failed: pct(failedUpdates),
     },
   ];
 
-  const activeAlertsCount = mockStore.notifications.filter((n) => !n.acknowledged).length;
+  const activeAlertsCount = notifications.filter((n) => !n.acknowledged).length;
 
   res.json({
     kpis: {
@@ -310,7 +703,7 @@ apiRouter.get('/dashboard/overview', requireAuth, (_req: AuthenticatedRequest, r
       staleDevices,
       compliantDevices,
       compliancePercentage,
-      slaTargetPercent: mockStore.settings.complianceSlaTargetPercent,
+      slaTargetPercent: settings.complianceSlaTargetPercent,
       win11EligibleCount,
       activeAlertsCount,
     },
@@ -318,10 +711,10 @@ apiRouter.get('/dashboard/overview', requireAuth, (_req: AuthenticatedRequest, r
     versionDistribution,
     featureCompliance,
     deploymentTrends,
-    ringSummaries: mockStore.deploymentGroups,
-    policyConflicts: detectPolicyConflicts(),
-    recentAlerts: mockStore.notifications.slice(0, 4),
-    meta: buildMeta(),
+    ringSummaries,
+    policyConflicts,
+    recentAlerts: notifications.slice(0, 4),
+    meta,
   });
 });
 
@@ -329,14 +722,15 @@ apiRouter.get('/dashboard/overview', requireAuth, (_req: AuthenticatedRequest, r
    DEVICE INVENTORY
    =========================== */
 
-apiRouter.get('/devices', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+apiRouter.get('/devices', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
   const updateStatus = typeof req.query.updateStatus === 'string' ? req.query.updateStatus : 'all';
   const complianceStatus = typeof req.query.complianceStatus === 'string' ? req.query.complianceStatus : 'all';
   const deploymentGroup = typeof req.query.deploymentGroup === 'string' ? req.query.deploymentGroup : 'all';
   const osVersion = typeof req.query.osVersion === 'string' ? req.query.osVersion : 'all';
 
-  let filtered = mockStore.devices;
+  const allDevices = await repository.listDevices();
+  let filtered = allDevices;
 
   if (search) {
     filtered = filtered.filter(
@@ -364,35 +758,58 @@ apiRouter.get('/devices', requireAuth, (req: AuthenticatedRequest, res: Response
 
   res.json({
     devices: filtered,
-    totalCount: mockStore.devices.length,
+    totalCount: allDevices.length,
     filteredCount: filtered.length,
-    meta: buildMeta(),
+    meta: await buildMeta(),
   });
 });
 
-apiRouter.get('/devices/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-  const device = mockStore.devices.find((d) => d.id === req.params.id);
+apiRouter.get('/devices/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const device = await repository.getDeviceById(String(req.params.id));
   if (!device) {
     res.status(404).json({ error: 'Device not found in inventory.' });
     return;
   }
-  res.json({ device, meta: buildMeta() });
+  res.json({ device, meta: await buildMeta() });
 });
 
 /* ===========================
    UPDATE POLICIES & RINGS
    =========================== */
 
-apiRouter.get('/policies', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
-  recomputeDerivedMetrics();
+apiRouter.get('/policies', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  const [
+    updateRings,
+    featurePolicies,
+    qualityPolicies,
+    driverPolicies,
+    conflicts,
+    groups,
+    changeRequests,
+    policyVersions,
+    meta,
+  ] = await Promise.all([
+    repository.listUpdateRings(),
+    repository.listFeaturePolicies(),
+    repository.listQualityPolicies(),
+    repository.listDriverPolicies(),
+    repository.detectPolicyConflicts(),
+    repository.listDeploymentGroups(),
+    repository.listChangeRequests(),
+    repository.listPolicyVersions(),
+    buildMeta(),
+  ]);
+
   res.json({
-    updateRings: mockStore.updateRings,
-    featurePolicies: mockStore.featurePolicies,
-    qualityPolicies: mockStore.qualityPolicies,
-    driverPolicies: mockStore.driverPolicies,
-    conflicts: detectPolicyConflicts(),
-    groups: mockStore.deploymentGroups,
-    meta: buildMeta(),
+    updateRings,
+    featurePolicies,
+    qualityPolicies,
+    driverPolicies,
+    conflicts,
+    groups,
+    changeRequests,
+    policyVersions,
+    meta,
   });
 });
 
@@ -400,53 +817,30 @@ apiRouter.post(
   '/policies/rings',
   requireAuth,
   requireRole(['Global Update Administrator', 'Intune Policy Operator']),
-  (req: AuthenticatedRequest, res: Response) => {
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-    if (name.length < 3 || name.length > 140) {
-      res.status(400).json({ error: 'Ring name must be between 3 and 140 characters.' });
-      return;
-    }
+  async (req: AuthenticatedRequest, res: Response) => {
+    const parsed = parseBody(createRingSchema, req, res);
+    if (!parsed) return;
 
-    if (!enforceWriteSafeguards(req, res, 'Update Ring', name, 'Create Update Ring Policy')) return;
+    if (!(await enforceWriteSafeguards(req, res, 'Update Ring', parsed.name, 'Create Update Ring Policy'))) return;
 
-    const deploymentGroup: DeploymentGroupType =
-      req.body.deploymentGroup === 'Pilot' ||
-      req.body.deploymentGroup === 'Production' ||
-      req.body.deploymentGroup === 'Critical Systems'
-        ? req.body.deploymentGroup
-        : 'Production';
-
-    const matchedGroup = mockStore.deploymentGroups.find((g) => g.tier === deploymentGroup);
-    const qualityDeferral = Math.min(30, Math.max(0, Number(req.body.qualityUpdateDeferralDays ?? 5)));
-    const featureDeferral = Math.min(365, Math.max(0, Number(req.body.featureUpdateDeferralDays ?? 0)));
-    const deadlineQuality = Math.min(30, Math.max(1, Number(req.body.deadlineForQualityUpdatesDays ?? 5)));
-    const deadlineFeature = Math.min(30, Math.max(2, Number(req.body.deadlineForFeatureUpdatesDays ?? 14)));
-    const gracePeriod = Math.min(7, Math.max(0, Number(req.body.gracePeriodDays ?? 2)));
-
+    const groups = await repository.listDeploymentGroups();
+    const matchedGroup = groups.find((g) => g.tier === parsed.deploymentGroup);
     const newRing: UpdateRingPolicy = {
       id: `ring-${crypto.randomBytes(4).toString('hex')}`,
-      name,
-      description:
-        typeof req.body.description === 'string'
-          ? req.body.description.trim().slice(0, 400)
-          : 'Custom enterprise Windows Update ring.',
+      name: parsed.name,
+      description: parsed.description,
       apiPlane: 'Intune WUfB Ring API',
-      deploymentGroup,
+      deploymentGroup: parsed.deploymentGroup,
       assignedGroupId: matchedGroup?.entraGroupId ?? 'aad-grp-002-production',
-      qualityUpdateDeferralDays: qualityDeferral,
-      featureUpdateDeferralDays: featureDeferral,
-      deadlineForQualityUpdatesDays: deadlineQuality,
-      deadlineForFeatureUpdatesDays: deadlineFeature,
-      gracePeriodDays: gracePeriod,
-      autoRestartBehavior:
-        req.body.autoRestartBehavior === 'Auto install and restart without end-user control' ||
-        req.body.autoRestartBehavior === 'Notify download' ||
-        req.body.autoRestartBehavior === 'Reset to default'
-          ? req.body.autoRestartBehavior
-          : 'Auto install and restart at maintenance time',
-      activeHoursStart: typeof req.body.activeHoursStart === 'string' ? req.body.activeHoursStart : '08:00',
-      activeHoursEnd: typeof req.body.activeHoursEnd === 'string' ? req.body.activeHoursEnd : '18:00',
-      allowWindows11Upgrade: Boolean(req.body.allowWindows11Upgrade ?? true),
+      qualityUpdateDeferralDays: parsed.qualityUpdateDeferralDays,
+      featureUpdateDeferralDays: parsed.featureUpdateDeferralDays,
+      deadlineForQualityUpdatesDays: parsed.deadlineForQualityUpdatesDays,
+      deadlineForFeatureUpdatesDays: parsed.deadlineForFeatureUpdatesDays,
+      gracePeriodDays: parsed.gracePeriodDays,
+      autoRestartBehavior: parsed.autoRestartBehavior,
+      activeHoursStart: parsed.activeHoursStart,
+      activeHoursEnd: parsed.activeHoursEnd,
+      allowWindows11Upgrade: parsed.allowWindows11Upgrade,
       status: 'Active',
       assignedDevices: matchedGroup?.deviceCount ?? 0,
       complianceRate: matchedGroup?.compliancePercent ?? 100,
@@ -454,18 +848,28 @@ apiRouter.post(
       modifiedBy: req.sessionUser?.email ?? 'admin@contoso-th.com',
     };
 
-    mockStore.updateRings.unshift(newRing);
-    recomputeDerivedMetrics();
+    await repository.saveUpdateRing(newRing);
+    await repository.addPolicyVersion({
+      policyId: newRing.id,
+      policyName: newRing.name,
+      snapshot: { ...newRing },
+      changedBy: newRing.modifiedBy,
+      changeRequestId: 'direct-sandbox',
+    });
 
-    appendAuditLog(req, {
+    await appendAuditLog(req, {
       action: 'Created Update Ring Policy',
       targetType: 'Update Ring',
       targetName: newRing.name,
       result: 'Success',
-      details: `Group: ${newRing.deploymentGroup}, Quality Deferral: ${qualityDeferral}d, Feature Deferral: ${featureDeferral}d, Deadline: ${deadlineQuality}d.`,
+      details: `Group: ${newRing.deploymentGroup}, Quality Deferral: ${newRing.qualityUpdateDeferralDays}d, Feature Deferral: ${newRing.featureUpdateDeferralDays}d, Deadline: ${newRing.deadlineForQualityUpdatesDays}d.`,
     });
 
-    res.status(201).json({ policy: newRing, conflicts: detectPolicyConflicts(), meta: buildMeta() });
+    res.status(201).json({
+      policy: newRing,
+      conflicts: await repository.detectPolicyConflicts(),
+      meta: await buildMeta(),
+    });
   }
 );
 
@@ -473,43 +877,47 @@ apiRouter.patch(
   '/policies/rings/:id',
   requireAuth,
   requireRole(['Global Update Administrator', 'Intune Policy Operator']),
-  (req: AuthenticatedRequest, res: Response) => {
-    const ring = mockStore.updateRings.find((r) => r.id === req.params.id);
+  async (req: AuthenticatedRequest, res: Response) => {
+    const rings = await repository.listUpdateRings();
+    const ring = rings.find((r) => r.id === req.params.id);
     if (!ring) {
       res.status(404).json({ error: 'Update ring not found.' });
       return;
     }
 
-    if (!enforceWriteSafeguards(req, res, 'Update Ring', ring.name, 'Update Ring Configuration')) return;
+    const parsed = parseBody(updateRingSchema, req, res);
+    if (!parsed) return;
 
-    if (typeof req.body.qualityUpdateDeferralDays === 'number') {
-      ring.qualityUpdateDeferralDays = Math.min(30, Math.max(0, Math.round(req.body.qualityUpdateDeferralDays)));
+    if (!(await enforceWriteSafeguards(req, res, 'Update Ring', ring.name, 'Update Ring Configuration'))) return;
+
+    if (typeof parsed.qualityUpdateDeferralDays === 'number') {
+      ring.qualityUpdateDeferralDays = parsed.qualityUpdateDeferralDays;
     }
-    if (typeof req.body.featureUpdateDeferralDays === 'number') {
-      ring.featureUpdateDeferralDays = Math.min(365, Math.max(0, Math.round(req.body.featureUpdateDeferralDays)));
+    if (typeof parsed.featureUpdateDeferralDays === 'number') {
+      ring.featureUpdateDeferralDays = parsed.featureUpdateDeferralDays;
     }
-    if (typeof req.body.deadlineForQualityUpdatesDays === 'number') {
-      ring.deadlineForQualityUpdatesDays = Math.min(30, Math.max(1, Math.round(req.body.deadlineForQualityUpdatesDays)));
+    if (typeof parsed.deadlineForQualityUpdatesDays === 'number') {
+      ring.deadlineForQualityUpdatesDays = parsed.deadlineForQualityUpdatesDays;
     }
-    if (typeof req.body.gracePeriodDays === 'number') {
-      ring.gracePeriodDays = Math.min(7, Math.max(0, Math.round(req.body.gracePeriodDays)));
+    if (typeof parsed.gracePeriodDays === 'number') {
+      ring.gracePeriodDays = parsed.gracePeriodDays;
     }
-    if (req.body.status === 'Active' || req.body.status === 'Paused') {
-      ring.status = req.body.status;
-    }
-    if (
-      req.body.autoRestartBehavior === 'Auto install and restart at maintenance time' ||
-      req.body.autoRestartBehavior === 'Auto install and restart without end-user control' ||
-      req.body.autoRestartBehavior === 'Notify download' ||
-      req.body.autoRestartBehavior === 'Reset to default'
-    ) {
-      ring.autoRestartBehavior = req.body.autoRestartBehavior;
-    }
+    if (parsed.status) ring.status = parsed.status;
+    if (parsed.autoRestartBehavior) ring.autoRestartBehavior = parsed.autoRestartBehavior;
 
     ring.lastModified = new Date().toISOString();
     ring.modifiedBy = req.sessionUser?.email ?? ring.modifiedBy;
 
-    appendAuditLog(req, {
+    await repository.saveUpdateRing(ring);
+    await repository.addPolicyVersion({
+      policyId: ring.id,
+      policyName: ring.name,
+      snapshot: { ...ring },
+      changedBy: ring.modifiedBy,
+      changeRequestId: 'direct-sandbox',
+    });
+
+    await appendAuditLog(req, {
       action: 'Modified Update Ring Policy',
       targetType: 'Update Ring',
       targetName: ring.name,
@@ -517,7 +925,11 @@ apiRouter.patch(
       details: `Status: ${ring.status}, Quality Deferral: ${ring.qualityUpdateDeferralDays}d, Feature Deferral: ${ring.featureUpdateDeferralDays}d, Deadline: ${ring.deadlineForQualityUpdatesDays}d.`,
     });
 
-    res.json({ policy: ring, conflicts: detectPolicyConflicts(), meta: buildMeta() });
+    res.json({
+      policy: ring,
+      conflicts: await repository.detectPolicyConflicts(),
+      meta: await buildMeta(),
+    });
   }
 );
 
@@ -525,35 +937,24 @@ apiRouter.post(
   '/policies/feature',
   requireAuth,
   requireRole(['Global Update Administrator', 'Intune Policy Operator']),
-  (req: AuthenticatedRequest, res: Response) => {
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-    if (name.length < 3 || name.length > 140) {
-      res.status(400).json({ error: 'Policy name must be between 3 and 140 characters.' });
-      return;
-    }
-    if (!enforceWriteSafeguards(req, res, 'Feature Policy', name, 'Create Feature Update Policy')) return;
+  async (req: AuthenticatedRequest, res: Response) => {
+    const parsed = parseBody(createFeaturePolicySchema, req, res);
+    if (!parsed) return;
 
-    const deploymentGroup: DeploymentGroupType =
-      req.body.deploymentGroup === 'Pilot' ||
-      req.body.deploymentGroup === 'Production' ||
-      req.body.deploymentGroup === 'Critical Systems'
-        ? req.body.deploymentGroup
-        : 'Production';
-    const grp = mockStore.deploymentGroups.find((g) => g.tier === deploymentGroup);
+    if (!(await enforceWriteSafeguards(req, res, 'Feature Policy', parsed.name, 'Create Feature Update Policy'))) return;
 
+    const groups = await repository.listDeploymentGroups();
+    const grp = groups.find((g) => g.tier === parsed.deploymentGroup);
     const newPolicy: FeatureUpdatePolicy = {
       id: `feat-${crypto.randomBytes(4).toString('hex')}`,
-      name,
-      description: typeof req.body.description === 'string' ? req.body.description.trim().slice(0, 400) : '',
+      name: parsed.name,
+      description: parsed.description,
       apiPlane: 'WUfB Deployment Service (Graph)',
-      targetVersion: typeof req.body.targetVersion === 'string' ? req.body.targetVersion : 'Windows 11, version 24H2',
-      rolloutMode:
-        req.body.rolloutMode === 'Immediate' || req.body.rolloutMode === 'Scheduled Offer'
-          ? req.body.rolloutMode
-          : 'Gradual Rollout',
-      offerStartDate: typeof req.body.offerStartDate === 'string' ? req.body.offerStartDate : '2026-12-15',
+      targetVersion: parsed.targetVersion,
+      rolloutMode: parsed.rolloutMode,
+      offerStartDate: parsed.offerStartDate,
       assignedGroupId: grp?.entraGroupId ?? 'aad-grp-002-production',
-      deploymentGroup,
+      deploymentGroup: parsed.deploymentGroup,
       status: 'Active',
       succeededCount: 0,
       inProgressCount: grp?.deviceCount ?? 0,
@@ -561,8 +962,8 @@ apiRouter.post(
       lastModified: new Date().toISOString(),
     };
 
-    mockStore.featurePolicies.unshift(newPolicy);
-    appendAuditLog(req, {
+    await repository.saveFeaturePolicy(newPolicy);
+    await appendAuditLog(req, {
       action: 'Created Feature Update Policy',
       targetType: 'Feature Policy',
       targetName: newPolicy.name,
@@ -570,7 +971,11 @@ apiRouter.post(
       details: `Target: ${newPolicy.targetVersion}, Group: ${newPolicy.deploymentGroup}, Mode: ${newPolicy.rolloutMode}.`,
     });
 
-    res.status(201).json({ policy: newPolicy, conflicts: detectPolicyConflicts(), meta: buildMeta() });
+    res.status(201).json({
+      policy: newPolicy,
+      conflicts: await repository.detectPolicyConflicts(),
+      meta: await buildMeta(),
+    });
   }
 );
 
@@ -578,33 +983,25 @@ apiRouter.post(
   '/policies/quality',
   requireAuth,
   requireRole(['Global Update Administrator', 'Intune Policy Operator']),
-  (req: AuthenticatedRequest, res: Response) => {
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-    if (name.length < 3 || name.length > 140) {
-      res.status(400).json({ error: 'Policy name must be between 3 and 140 characters.' });
-      return;
-    }
-    if (!enforceWriteSafeguards(req, res, 'Quality Policy', name, 'Create Quality Update Policy')) return;
+  async (req: AuthenticatedRequest, res: Response) => {
+    const parsed = parseBody(createQualityPolicySchema, req, res);
+    if (!parsed) return;
 
-    const deploymentGroup: DeploymentGroupType =
-      req.body.deploymentGroup === 'Pilot' ||
-      req.body.deploymentGroup === 'Production' ||
-      req.body.deploymentGroup === 'Critical Systems'
-        ? req.body.deploymentGroup
-        : 'Pilot';
-    const grp = mockStore.deploymentGroups.find((g) => g.tier === deploymentGroup);
+    if (!(await enforceWriteSafeguards(req, res, 'Quality Policy', parsed.name, 'Create Quality Update Policy'))) return;
 
+    const groups = await repository.listDeploymentGroups();
+    const grp = groups.find((g) => g.tier === parsed.deploymentGroup);
     const newPolicy: QualityUpdatePolicy = {
       id: `qual-${crypto.randomBytes(4).toString('hex')}`,
-      name,
-      description: typeof req.body.description === 'string' ? req.body.description.trim().slice(0, 400) : '',
-      apiPlane: Boolean(req.body.expediteEnabled) ? 'WUfB Deployment Service (Graph)' : 'Intune WUfB Ring API',
-      releaseId: typeof req.body.releaseId === 'string' ? req.body.releaseId.trim() : '2026.12 B',
-      kbArticle: typeof req.body.kbArticle === 'string' ? req.body.kbArticle.trim() : 'KB5053598',
-      expediteEnabled: Boolean(req.body.expediteEnabled),
-      daysUntilForcedReboot: Math.min(14, Math.max(0, Number(req.body.daysUntilForcedReboot ?? 2))),
+      name: parsed.name,
+      description: parsed.description,
+      apiPlane: parsed.expediteEnabled ? 'WUfB Deployment Service (Graph)' : 'Intune WUfB Ring API',
+      releaseId: parsed.releaseId,
+      kbArticle: parsed.kbArticle,
+      expediteEnabled: parsed.expediteEnabled,
+      daysUntilForcedReboot: parsed.daysUntilForcedReboot,
       assignedGroupId: grp?.entraGroupId ?? 'aad-grp-001-pilot',
-      deploymentGroup,
+      deploymentGroup: parsed.deploymentGroup,
       status: 'Active',
       installedCount: 0,
       pendingCount: grp?.deviceCount ?? 0,
@@ -612,8 +1009,8 @@ apiRouter.post(
       lastModified: new Date().toISOString(),
     };
 
-    mockStore.qualityPolicies.unshift(newPolicy);
-    appendAuditLog(req, {
+    await repository.saveQualityPolicy(newPolicy);
+    await appendAuditLog(req, {
       action: 'Created Quality Update Policy',
       targetType: 'Quality Policy',
       targetName: newPolicy.name,
@@ -621,7 +1018,7 @@ apiRouter.post(
       details: `Release: ${newPolicy.releaseId} (${newPolicy.kbArticle}), Expedite: ${newPolicy.expediteEnabled}, Reboot Deadline: ${newPolicy.daysUntilForcedReboot}d.`,
     });
 
-    res.status(201).json({ policy: newPolicy, meta: buildMeta() });
+    res.status(201).json({ policy: newPolicy, meta: await buildMeta() });
   }
 );
 
@@ -629,27 +1026,29 @@ apiRouter.patch(
   '/policies/driver/:id',
   requireAuth,
   requireRole(['Global Update Administrator', 'Intune Policy Operator']),
-  (req: AuthenticatedRequest, res: Response) => {
-    const policy: DriverUpdatePolicy | undefined = mockStore.driverPolicies.find((d) => d.id === req.params.id);
+  async (req: AuthenticatedRequest, res: Response) => {
+    const drivers = await repository.listDriverPolicies();
+    const policy: DriverUpdatePolicy | undefined = drivers.find((d) => d.id === req.params.id);
     if (!policy) {
       res.status(404).json({ error: 'Driver update policy not found.' });
       return;
     }
-    if (!enforceWriteSafeguards(req, res, 'Driver Policy', policy.name, 'Update Driver Approval Policy')) return;
 
-    if (req.body.approvalMethod === 'Automatic' || req.body.approvalMethod === 'Manual Review') {
-      policy.approvalMethod = req.body.approvalMethod;
-    }
-    if (req.body.status === 'Active' || req.body.status === 'Paused') {
-      policy.status = req.body.status;
-    }
-    if (req.body.approvePendingDrivers === true && policy.pendingReviewCount > 0) {
+    const parsed = parseBody(updateDriverPolicySchema, req, res);
+    if (!parsed) return;
+
+    if (!(await enforceWriteSafeguards(req, res, 'Driver Policy', policy.name, 'Update Driver Approval Policy'))) return;
+
+    if (parsed.approvalMethod) policy.approvalMethod = parsed.approvalMethod;
+    if (parsed.status) policy.status = parsed.status;
+    if (parsed.approvePendingDrivers && policy.pendingReviewCount > 0) {
       policy.approvedDriversCount += policy.pendingReviewCount;
       policy.pendingReviewCount = 0;
     }
     policy.lastModified = new Date().toISOString();
 
-    appendAuditLog(req, {
+    await repository.saveDriverPolicy(policy);
+    await appendAuditLog(req, {
       action: 'Updated Driver Update Policy',
       targetType: 'Driver Policy',
       targetName: policy.name,
@@ -657,7 +1056,347 @@ apiRouter.patch(
       details: `Approval Method: ${policy.approvalMethod}, Status: ${policy.status}, Approved Drivers: ${policy.approvedDriversCount}.`,
     });
 
-    res.json({ policy, meta: buildMeta() });
+    res.json({ policy, meta: await buildMeta() });
+  }
+);
+
+/* ===========================
+   CHANGE REQUEST GOVERNANCE & APPROVAL WORKFLOW
+   =========================== */
+
+apiRouter.get('/change-requests', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  const [changeRequests, policyVersions, meta] = await Promise.all([
+    repository.listChangeRequests(),
+    repository.listPolicyVersions(),
+    buildMeta(),
+  ]);
+  res.json({ changeRequests, policyVersions, meta });
+});
+
+apiRouter.post(
+  '/change-requests',
+  requireAuth,
+  requireRole(['Global Update Administrator', 'Intune Policy Operator']),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const parsed = parseBody(createChangeRequestSchema, req, res);
+    if (!parsed) return;
+
+    const [groups, featurePolicies, updateRings] = await Promise.all([
+      repository.listDeploymentGroups(),
+      repository.listFeaturePolicies(),
+      repository.listUpdateRings(),
+    ]);
+
+    const grp = groups.find((g) => g.tier === parsed.deploymentGroup);
+    const affectedDevicesCount = grp?.deviceCount ?? 0;
+
+    let conflictDetected = false;
+    let conflictSummary: string | undefined;
+    if (
+      parsed.changeType === 'Modify Update Ring' &&
+      typeof parsed.payload.featureUpdateDeferralDays === 'number' &&
+      parsed.payload.featureUpdateDeferralDays > 0
+    ) {
+      const hasFeaturePolicy = featurePolicies.some(
+        (fp) => fp.status === 'Active' && fp.deploymentGroup === parsed.deploymentGroup
+      );
+      if (hasFeaturePolicy) {
+        conflictDetected = true;
+        conflictSummary = `Non-zero feature deferral (${parsed.payload.featureUpdateDeferralDays}d) overlaps with active WUfB DS Feature Policy on ${parsed.deploymentGroup}.`;
+      }
+    }
+
+    const existingRing = parsed.targetPolicyId
+      ? updateRings.find((r) => r.id === parsed.targetPolicyId)
+      : undefined;
+
+    const cr: PolicyChangeRequest = {
+      id: `cr-${crypto.randomBytes(4).toString('hex')}`,
+      title: parsed.title,
+      changeType: parsed.changeType,
+      targetPolicyId: parsed.targetPolicyId,
+      targetPolicyName: parsed.targetPolicyName,
+      payload: parsed.payload,
+      previousSnapshot: existingRing ? { ...existingRing } : undefined,
+      impact: {
+        targetGroup: parsed.deploymentGroup,
+        affectedDevicesCount,
+        apiPlane:
+          parsed.changeType === 'Create Feature Policy' || parsed.changeType === 'Approve Driver Batch'
+            ? 'WUfB Deployment Service (Graph)'
+            : 'Intune WUfB Ring API',
+        conflictDetected,
+        conflictSummary,
+      },
+      status: 'Pending Approval',
+      requestedByEmail: req.sessionUser?.email ?? 'operator@contoso-th.com',
+      requestedByName: req.sessionUser?.displayName ?? 'Operator',
+      requestedAt: new Date().toISOString(),
+    };
+
+    await repository.addChangeRequest(cr);
+    await appendAuditLog(req, {
+      action: 'Submitted Policy Change Request',
+      targetType: 'Update Ring',
+      targetName: `${cr.id}: ${cr.title}`,
+      result: 'Success',
+      details: `Impact: ${cr.impact.affectedDevicesCount} devices (${cr.impact.targetGroup}). Conflict: ${cr.impact.conflictDetected}.`,
+    });
+
+    res.status(201).json({ changeRequest: cr, meta: await buildMeta() });
+  }
+);
+
+apiRouter.post(
+  '/change-requests/:id/approve',
+  requireAuth,
+  requireRole(['Global Update Administrator']),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const cr = await repository.getChangeRequest(String(req.params.id));
+    if (!cr) {
+      res.status(404).json({ error: 'Change request not found.' });
+      return;
+    }
+    if (cr.status !== 'Pending Approval') {
+      res.status(409).json({ error: `Change request is already ${cr.status}.` });
+      return;
+    }
+
+    const parsed = parseBody(approveChangeRequestSchema, req, res);
+    if (!parsed) return;
+
+    if (cr.requestedByEmail === req.sessionUser?.email && parsed.dualControlOverride !== true) {
+      await appendAuditLog(req, {
+        action: 'Blocked Self-Approval (Separation of Duties)',
+        targetType: 'Update Ring',
+        targetName: cr.id,
+        result: 'Denied (RBAC)',
+        details: `Requester ${cr.requestedByEmail} cannot self-approve without dual-control override.`,
+      });
+      res.status(403).json({
+        error: 'Separation of Duties: A different Global Update Administrator must approve this change request.',
+        code: 'SEPARATION_OF_DUTIES',
+      });
+      return;
+    }
+
+    cr.status = parsed.decision;
+    cr.approvedByEmail = req.sessionUser?.email;
+    cr.approvedByName = req.sessionUser?.displayName;
+    cr.approvedAt = new Date().toISOString();
+    cr.approvalNotes = parsed.notes;
+
+    await repository.updateChangeRequest(cr, {
+      approverEmail: cr.approvedByEmail || 'admin@tenant',
+      approverName: cr.approvedByName || 'Administrator',
+      decision: parsed.decision,
+      notes: parsed.notes,
+    });
+
+    await appendAuditLog(req, {
+      action: `${parsed.decision} Policy Change Request`,
+      targetType: 'Update Ring',
+      targetName: `${cr.id}: ${cr.title}`,
+      result: 'Success',
+      details: parsed.notes || `Decision ${parsed.decision} recorded by ${cr.approvedByEmail}.`,
+    });
+
+    res.json({ changeRequest: cr, meta: await buildMeta() });
+  }
+);
+
+apiRouter.post(
+  '/change-requests/:id/deploy',
+  requireAuth,
+  requireRole(['Global Update Administrator', 'Intune Policy Operator']),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const idempotencyKey = req.headers['idempotency-key'];
+    if (typeof idempotencyKey === 'string' && idempotencyKey.trim()) {
+      const existing = await repository.findChangeRequestByIdempotency(idempotencyKey.trim());
+      if (existing) {
+        res.json({ changeRequest: existing, idempotentReplay: true, meta: await buildMeta() });
+        return;
+      }
+    }
+
+    const cr = await repository.getChangeRequest(String(req.params.id));
+    if (!cr) {
+      res.status(404).json({ error: 'Change request not found.' });
+      return;
+    }
+    if (cr.status !== 'Approved') {
+      res.status(409).json({ error: 'Change request must be Approved before deployment.' });
+      return;
+    }
+
+    if (
+      !(await enforceWriteSafeguards(req, res, 'Update Ring', cr.title, 'Deploy Approved Change Request', {
+        allowInLiveGraphGovernance: true,
+      }))
+    ) {
+      return;
+    }
+
+    const actorEmail = req.sessionUser?.email ?? 'operator@tenant';
+    const updateRings = await repository.listUpdateRings();
+    const targetRing = cr.targetPolicyId ? updateRings.find((r) => r.id === cr.targetPolicyId) : undefined;
+
+    try {
+      await executePolicyChangeOnGraph(cr, actorEmail, targetRing, false);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Microsoft Graph policy deployment failed.';
+      await appendAuditLog(req, {
+        action: 'Failed Policy Change Deployment',
+        targetType: 'Update Ring',
+        targetName: `${cr.id}: ${cr.targetPolicyName}`,
+        result: 'Denied (RBAC)',
+        details: msg,
+      });
+      await dispatchOperationalAlert({
+        alertId: cr.id,
+        severity: 'Critical',
+        category: 'Policy Deployment Failure',
+        title: `Policy deployment failed: ${cr.targetPolicyName}`,
+        message: msg,
+        actorEmail,
+      });
+      res.status(502).json({ error: msg, code: 'GRAPH_DEPLOY_FAILED' });
+      return;
+    }
+
+    if (cr.changeType === 'Modify Update Ring' && targetRing) {
+      cr.previousSnapshot = { ...targetRing };
+      if (typeof cr.payload.featureUpdateDeferralDays === 'number') {
+        targetRing.featureUpdateDeferralDays = cr.payload.featureUpdateDeferralDays;
+      }
+      if (typeof cr.payload.qualityUpdateDeferralDays === 'number') {
+        targetRing.qualityUpdateDeferralDays = cr.payload.qualityUpdateDeferralDays;
+      }
+      if (cr.payload.status === 'Active' || cr.payload.status === 'Paused') {
+        targetRing.status = cr.payload.status;
+      }
+      targetRing.lastModified = new Date().toISOString();
+      targetRing.modifiedBy = actorEmail;
+
+      await repository.saveUpdateRing(targetRing);
+      await repository.addPolicyVersion({
+        policyId: targetRing.id,
+        policyName: targetRing.name,
+        snapshot: { ...targetRing },
+        changedBy: targetRing.modifiedBy,
+        changeRequestId: cr.id,
+      });
+    }
+
+    cr.status = 'Deployed';
+    cr.deployedByEmail = actorEmail;
+    cr.deployedAt = new Date().toISOString();
+    if (typeof idempotencyKey === 'string' && idempotencyKey.trim()) {
+      cr.idempotencyKey = idempotencyKey.trim();
+    }
+
+    await repository.updateChangeRequest(cr);
+    await appendAuditLog(req, {
+      action: 'Deployed Approved Policy Change',
+      targetType: 'Update Ring',
+      targetName: `${cr.id}: ${cr.targetPolicyName}`,
+      result: 'Success',
+      details: `Applied approved configuration to ${cr.impact.affectedDevicesCount} endpoints (${cr.impact.targetGroup}).`,
+    });
+    await dispatchOperationalAlert({
+      alertId: cr.id,
+      severity: 'Info',
+      category: 'Policy Deployment',
+      title: `Deployed approved change: ${cr.targetPolicyName}`,
+      message: `Applied ${cr.changeType} to ${cr.impact.affectedDevicesCount} devices (${cr.impact.targetGroup}).`,
+      actorEmail,
+    });
+
+    res.json({
+      changeRequest: cr,
+      conflicts: await repository.detectPolicyConflicts(),
+      meta: await buildMeta(),
+    });
+  }
+);
+
+apiRouter.post(
+  '/change-requests/:id/rollback',
+  requireAuth,
+  requireRole(['Global Update Administrator']),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const cr = await repository.getChangeRequest(String(req.params.id));
+    if (!cr) {
+      res.status(404).json({ error: 'Change request not found.' });
+      return;
+    }
+    if (cr.status !== 'Deployed') {
+      res.status(409).json({ error: 'Only Deployed change requests can be rolled back.' });
+      return;
+    }
+
+    if (
+      !(await enforceWriteSafeguards(req, res, 'Update Ring', cr.title, 'Rollback Policy Configuration', {
+        allowInLiveGraphGovernance: true,
+      }))
+    ) {
+      return;
+    }
+
+    const actorEmail = req.sessionUser?.email ?? 'admin@tenant';
+    const updateRings = await repository.listUpdateRings();
+    const targetRing = cr.targetPolicyId ? updateRings.find((r) => r.id === cr.targetPolicyId) : undefined;
+
+    try {
+      await executePolicyChangeOnGraph(cr, actorEmail, targetRing, true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Microsoft Graph policy rollback failed.';
+      res.status(502).json({ error: msg, code: 'GRAPH_ROLLBACK_FAILED' });
+      return;
+    }
+
+    if (targetRing && cr.previousSnapshot) {
+      if (typeof cr.previousSnapshot.featureUpdateDeferralDays === 'number') {
+        targetRing.featureUpdateDeferralDays = cr.previousSnapshot.featureUpdateDeferralDays;
+      }
+      if (typeof cr.previousSnapshot.qualityUpdateDeferralDays === 'number') {
+        targetRing.qualityUpdateDeferralDays = cr.previousSnapshot.qualityUpdateDeferralDays;
+      }
+      if (cr.previousSnapshot.status === 'Active' || cr.previousSnapshot.status === 'Paused') {
+        targetRing.status = cr.previousSnapshot.status;
+      }
+      targetRing.lastModified = new Date().toISOString();
+      targetRing.modifiedBy = actorEmail;
+
+      await repository.saveUpdateRing(targetRing);
+      await repository.addPolicyVersion({
+        policyId: targetRing.id,
+        policyName: targetRing.name,
+        snapshot: { ...targetRing },
+        changedBy: targetRing.modifiedBy,
+        changeRequestId: `${cr.id}-rollback`,
+      });
+    }
+
+    cr.status = 'Rolled Back';
+    cr.rolledBackAt = new Date().toISOString();
+    cr.rollbackNotes =
+      'Intune policy configuration reverted to pre-change snapshot. Note: OS-level updates already installed on endpoints require separate WUfB uninstall/recovery remediation.';
+
+    await repository.updateChangeRequest(cr);
+    await appendAuditLog(req, {
+      action: 'Rolled Back Policy Configuration',
+      targetType: 'Update Ring',
+      targetName: `${cr.id}: ${cr.targetPolicyName}`,
+      result: 'Success',
+      details: cr.rollbackNotes,
+    });
+
+    res.json({
+      changeRequest: cr,
+      conflicts: await repository.detectPolicyConflicts(),
+      meta: await buildMeta(),
+    });
   }
 );
 
@@ -665,49 +1404,57 @@ apiRouter.patch(
    DEPLOYMENT GROUPS
    =========================== */
 
-apiRouter.get('/groups', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
-  recomputeDerivedMetrics();
-  const groupsWithDevices = mockStore.deploymentGroups.map((group) => ({
+apiRouter.get('/groups', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  const [groups, devices, meta] = await Promise.all([
+    repository.listDeploymentGroups(),
+    repository.listDevices(),
+    buildMeta(),
+  ]);
+  const groupsWithDevices = groups.map((group) => ({
     ...group,
-    devices: mockStore.devices.filter((d) => d.deploymentGroupId === group.id),
+    devices: devices.filter((d) => d.deploymentGroupId === group.id || d.deploymentGroup === group.tier),
   }));
-  res.json({ groups: groupsWithDevices, meta: buildMeta() });
+  res.json({ groups: groupsWithDevices, meta });
 });
 
 apiRouter.patch(
   '/groups/reassign-device',
   requireAuth,
   requireRole(['Global Update Administrator', 'Intune Policy Operator']),
-  (req: AuthenticatedRequest, res: Response) => {
-    const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId : '';
-    const targetGroupId = typeof req.body?.targetGroupId === 'string' ? req.body.targetGroupId : '';
+  async (req: AuthenticatedRequest, res: Response) => {
+    const parsed = parseBody(reassignGroupSchema, req, res);
+    if (!parsed) return;
 
-    const device = mockStore.devices.find((d) => d.id === deviceId);
-    const targetGroup = mockStore.deploymentGroups.find((g) => g.id === targetGroupId);
+    const [device, groups] = await Promise.all([
+      repository.getDeviceById(parsed.deviceId),
+      repository.listDeploymentGroups(),
+    ]);
+    const targetGroup = groups.find((g) => g.id === parsed.targetGroupId);
     if (!device || !targetGroup) {
       res.status(404).json({ error: 'Device or target deployment group not found.' });
       return;
     }
 
     if (
-      !enforceWriteSafeguards(
+      !(await enforceWriteSafeguards(
         req,
         res,
         'Deployment Group',
         `${device.deviceName} -> ${targetGroup.name}`,
         'Reassign Device Deployment Group'
-      )
+      ))
     ) {
       return;
     }
 
     const previousGroup = device.deploymentGroup;
-    device.deploymentGroupId = targetGroup.id;
-    device.deploymentGroup = targetGroup.tier;
-    device.ringName = targetGroup.ringName;
-    recomputeDerivedMetrics();
+    const updated = await repository.reassignDeviceGroup(device.id, targetGroup.id);
+    if (!updated) {
+      res.status(404).json({ error: 'Unable to update device assignment.' });
+      return;
+    }
 
-    appendAuditLog(req, {
+    await appendAuditLog(req, {
       action: 'Reassigned Device to Deployment Group',
       targetType: 'Deployment Group',
       targetName: `${device.deviceName} -> ${targetGroup.name}`,
@@ -715,7 +1462,7 @@ apiRouter.patch(
       details: `Moved ${device.deviceName} from ${previousGroup} to ${targetGroup.tier} (${targetGroup.entraGroupId}).`,
     });
 
-    res.json({ device, groups: mockStore.deploymentGroups, meta: buildMeta() });
+    res.json({ device: updated.device, groups: updated.groups, meta: await buildMeta() });
   }
 );
 
@@ -723,13 +1470,18 @@ apiRouter.patch(
    COMPLIANCE & REMEDIATION
    =========================== */
 
-apiRouter.get('/compliance', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
-  recomputeDerivedMetrics();
-  const nonCompliantDevices = mockStore.devices.filter((d) => d.complianceStatus !== 'Compliant');
-  const failedDevices = mockStore.devices.filter((d) => d.updateStatus === 'Failed');
-  const staleDevices = mockStore.devices.filter((d) => d.daysSinceCheckIn >= mockStore.settings.staleDeviceThresholdDays);
+apiRouter.get('/compliance', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  const [devices, settings, policyConflicts, meta] = await Promise.all([
+    repository.listDevices(),
+    repository.getSystemSettings(),
+    repository.detectPolicyConflicts(),
+    buildMeta(),
+  ]);
 
-  // Aggregate failure error codes
+  const nonCompliantDevices = devices.filter((d) => d.complianceStatus !== 'Compliant');
+  const failedDevices = devices.filter((d) => d.updateStatus === 'Failed');
+  const staleDevices = devices.filter((d) => d.daysSinceCheckIn >= settings.staleDeviceThresholdDays);
+
   const errorMap = new Map<string, { code: string; count: number; message: string; devices: string[] }>();
   for (const d of failedDevices) {
     const code = d.lastErrorCode || '0x80240001';
@@ -747,9 +1499,8 @@ apiRouter.get('/compliance', requireAuth, (_req: AuthenticatedRequest, res: Resp
     }
   }
 
-  // Department compliance breakdown
   const deptMap = new Map<string, { department: string; total: number; compliant: number; failed: number }>();
-  for (const d of mockStore.devices) {
+  for (const d of devices) {
     const entry = deptMap.get(d.department) ?? { department: d.department, total: 0, compliant: 0, failed: 0 };
     entry.total += 1;
     if (d.complianceStatus === 'Compliant') entry.compliant += 1;
@@ -759,24 +1510,24 @@ apiRouter.get('/compliance', requireAuth, (_req: AuthenticatedRequest, res: Resp
 
   const departmentCompliance = Array.from(deptMap.values()).map((d) => ({
     ...d,
-    compliancePercent: Number(((d.compliant / d.total) * 100).toFixed(1)),
+    compliancePercent: d.total > 0 ? Number(((d.compliant / d.total) * 100).toFixed(1)) : 100,
   }));
 
   res.json({
     summary: {
-      totalDevices: mockStore.devices.length,
-      compliantCount: mockStore.devices.length - nonCompliantDevices.length,
+      totalDevices: devices.length,
+      compliantCount: devices.length - nonCompliantDevices.length,
       nonCompliantCount: nonCompliantDevices.filter((d) => d.complianceStatus === 'Non-compliant').length,
       gracePeriodCount: nonCompliantDevices.filter((d) => d.complianceStatus === 'In grace period').length,
       failedCount: failedDevices.length,
       staleCount: staleDevices.length,
-      slaTargetPercent: mockStore.settings.complianceSlaTargetPercent,
+      slaTargetPercent: settings.complianceSlaTargetPercent,
     },
     nonCompliantDevices,
     errorCodeBreakdown: Array.from(errorMap.values()),
     departmentCompliance,
-    policyConflicts: detectPolicyConflicts(),
-    meta: buildMeta(),
+    policyConflicts,
+    meta,
   });
 });
 
@@ -784,12 +1535,43 @@ apiRouter.get('/compliance', requireAuth, (_req: AuthenticatedRequest, res: Resp
    REPORTS & REAL CSV/XLSX EXPORT
    =========================== */
 
-function buildReportRows(reportType: string): { title: string; rows: Record<string, string | number>[] } {
+async function buildReportRows(
+  reportType: string,
+  filters?: { deploymentGroup?: string; updateStatus?: string }
+): Promise<{ title: string; rows: Record<string, string | number>[] }> {
+  if (reportType === 'audit') {
+    const logs = await repository.listAuditLogs();
+    return {
+      title: 'Enterprise_Audit_Trail_Report',
+      rows: logs.map((l) => ({
+        'Event ID': l.id,
+        'Occurred At (UTC)': l.timestamp,
+        Actor: l.actorName,
+        'Actor Email': l.actorEmail,
+        Role: l.actorRole,
+        Action: l.action,
+        'Target Type': l.targetType,
+        'Target Name': l.targetName,
+        Result: l.result,
+        'Source IP': l.sourceIp,
+        Details: l.details,
+      })),
+    };
+  }
+
+  let devices = await repository.listDevices();
+  if (filters?.deploymentGroup && filters.deploymentGroup !== 'all') {
+    devices = devices.filter((d) => d.deploymentGroup === filters.deploymentGroup);
+  }
+  if (filters?.updateStatus && filters.updateStatus !== 'all') {
+    devices = devices.filter((d) => d.updateStatus === filters.updateStatus);
+  }
+
   switch (reportType) {
     case 'failed':
       return {
         title: 'Failed_Updates_Report',
-        rows: mockStore.devices
+        rows: devices
           .filter((d) => d.updateStatus === 'Failed' || d.updateStatus === 'Stale (>90d)')
           .map((d) => ({
             'Device Name': d.deviceName,
@@ -808,7 +1590,7 @@ function buildReportRows(reportType: string): { title: string; rows: Record<stri
     case 'versions':
       return {
         title: 'Windows_Version_Distribution_Report',
-        rows: mockStore.devices.map((d) => ({
+        rows: devices.map((d) => ({
           'Device Name': d.deviceName,
           Department: d.department,
           'Windows Edition': d.windowsEdition,
@@ -823,7 +1605,7 @@ function buildReportRows(reportType: string): { title: string; rows: Record<stri
     case 'history':
       return {
         title: 'Device_Update_History_Report',
-        rows: mockStore.devices.flatMap((d) =>
+        rows: devices.flatMap((d) =>
           d.updateHistory.map((h) => ({
             'Device Name': d.deviceName,
             'Assigned User': d.assignedUser,
@@ -841,7 +1623,7 @@ function buildReportRows(reportType: string): { title: string; rows: Record<stri
     default:
       return {
         title: 'Update_Compliance_Report',
-        rows: mockStore.devices.map((d) => ({
+        rows: devices.map((d) => ({
           'Device Name': d.deviceName,
           'Intune Device ID': d.deviceId,
           'Assigned User': d.assignedUser,
@@ -860,9 +1642,8 @@ function buildReportRows(reportType: string): { title: string; rows: Record<stri
   }
 }
 
-function escapeCsvCell(value: string | number): string {
+export function escapeCsvCell(value: string | number): string {
   const str = String(value ?? '');
-  // Neutralize CSV formula injection (Excel DDE/macro prefixes)
   const neutralized = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
   if (/[",\n\r]/.test(neutralized)) {
     return `"${neutralized.replace(/"/g, '""')}"`;
@@ -870,20 +1651,24 @@ function escapeCsvCell(value: string | number): string {
   return neutralized;
 }
 
-apiRouter.get('/reports/preview', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+apiRouter.get('/reports/preview', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const type = typeof req.query.type === 'string' ? req.query.type : 'compliance';
-  const { title, rows } = buildReportRows(type);
-  res.json({ title, type, totalRows: rows.length, rows, meta: buildMeta() });
+  const deploymentGroup = typeof req.query.deploymentGroup === 'string' ? req.query.deploymentGroup : 'all';
+  const updateStatus = typeof req.query.updateStatus === 'string' ? req.query.updateStatus : 'all';
+  const { title, rows } = await buildReportRows(type, { deploymentGroup, updateStatus });
+  res.json({ title, type, totalRows: rows.length, rows, meta: await buildMeta() });
 });
 
 apiRouter.get('/reports/export', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const type = typeof req.query.type === 'string' ? req.query.type : 'compliance';
   const format = req.query.format === 'xlsx' ? 'xlsx' : 'csv';
-  const { title, rows } = buildReportRows(type);
+  const deploymentGroup = typeof req.query.deploymentGroup === 'string' ? req.query.deploymentGroup : 'all';
+  const updateStatus = typeof req.query.updateStatus === 'string' ? req.query.updateStatus : 'all';
+  const { title, rows } = await buildReportRows(type, { deploymentGroup, updateStatus });
   const dateStamp = new Date().toISOString().slice(0, 10);
   const safeFilename = `${title}_${dateStamp}`;
 
-  appendAuditLog(req, {
+  await appendAuditLog(req, {
     action: `Exported ${title.replace(/_/g, ' ')} (${format.toUpperCase()})`,
     targetType: 'Report Export',
     targetName: `${safeFilename}.${format}`,
@@ -899,79 +1684,84 @@ apiRouter.get('/reports/export', requireAuth, async (req: AuthenticatedRequest, 
     return;
   }
 
-  const headers = rows.length > 0 ? Object.keys(rows[0]) : [];
-  const csvLines = [
-    headers.map(escapeCsvCell).join(','),
-    ...rows.map((row) => headers.map((h) => escapeCsvCell(row[h])).join(',')),
-  ];
+  // Stream CSV row-by-row for large enterprise fleets with UTF-8 BOM
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}.csv"`);
-  res.send(`\uFEFF${csvLines.join('\r\n')}`);
+  res.write('\uFEFF');
+  if (rows.length > 0) {
+    const headers = Object.keys(rows[0]);
+    res.write(`${headers.map(escapeCsvCell).join(',')}\r\n`);
+    for (const row of rows) {
+      res.write(`${headers.map((h) => escapeCsvCell(row[h])).join(',')}\r\n`);
+    }
+  }
+  res.end();
 });
 
 /* ===========================
    NOTIFICATIONS & AUDIT LOGS
    =========================== */
 
-apiRouter.get('/notifications', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
+apiRouter.get('/notifications', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  const [notifications, meta] = await Promise.all([repository.listNotifications(), buildMeta()]);
   res.json({
-    notifications: mockStore.notifications,
-    unreadCount: mockStore.notifications.filter((n) => !n.acknowledged).length,
-    meta: buildMeta(),
+    notifications,
+    unreadCount: notifications.filter((n) => !n.acknowledged).length,
+    meta,
   });
 });
 
-apiRouter.patch('/notifications/:id/acknowledge', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-  const alert = mockStore.notifications.find((n) => n.id === req.params.id);
-  if (!alert) {
-    res.status(404).json({ error: 'Notification not found.' });
-    return;
-  }
-  alert.acknowledged = Boolean(req.body?.acknowledged ?? true);
-  res.json({ notification: alert, meta: buildMeta() });
-});
+apiRouter.patch(
+  '/notifications/:id/acknowledge',
+  requireAuth,
+  requireRole(['Global Update Administrator', 'Intune Policy Operator']),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const parsed = parseBody(acknowledgeNotificationSchema, req, res);
+    if (!parsed) return;
 
-apiRouter.get('/audit-logs', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-  const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+    const alert = await repository.acknowledgeNotification(String(req.params.id), parsed.acknowledged);
+    if (!alert) {
+      res.status(404).json({ error: 'Notification not found.' });
+      return;
+    }
+
+    await appendAuditLog(req, {
+      action: parsed.acknowledged ? 'Acknowledged Operational Alert' : 'Reopened Operational Alert',
+      targetType: 'System Setting',
+      targetName: alert.title,
+      result: 'Success',
+      details: `Alert ${alert.id} state set to acknowledged=${alert.acknowledged}.`,
+    });
+
+    res.json({ notification: alert, meta: await buildMeta() });
+  }
+);
+
+apiRouter.get('/audit-logs', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
   const resultFilter = typeof req.query.result === 'string' ? req.query.result : 'all';
-
-  let logs = mockStore.auditLogs;
-  if (search) {
-    logs = logs.filter(
-      (l) =>
-        l.actorName.toLowerCase().includes(search) ||
-        l.action.toLowerCase().includes(search) ||
-        l.targetName.toLowerCase().includes(search) ||
-        l.details.toLowerCase().includes(search)
-    );
-  }
-  if (resultFilter !== 'all') {
-    logs = logs.filter((l) => l.result === resultFilter);
-  }
-
-  res.json({ logs, totalCount: mockStore.auditLogs.length, meta: buildMeta() });
+  const [logs, meta] = await Promise.all([repository.listAuditLogs(search, resultFilter), buildMeta()]);
+  res.json({ logs, totalCount: logs.length, meta });
 });
 
 /* ===========================
    ADMINISTRATION / RBAC
    =========================== */
 
-apiRouter.get('/admin/rbac', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
-  res.json({
-    members: mockStore.rbacMembers,
-    meta: buildMeta(),
-  });
+apiRouter.get('/admin/rbac', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  const [members, meta] = await Promise.all([repository.listRbacMembers(), buildMeta()]);
+  res.json({ members, meta });
 });
 
 apiRouter.patch(
   '/admin/rbac/:memberId',
   requireAuth,
-  (req: AuthenticatedRequest, res: Response) => {
+  async (req: AuthenticatedRequest, res: Response) => {
     if (req.sessionUser?.role !== 'Global Update Administrator') {
-      appendAuditLog(req, {
+      await appendAuditLog(req, {
         action: 'Attempted RBAC Role Assignment Change',
         targetType: 'RBAC',
-        targetName: req.params.memberId,
+        targetName: String(req.params.memberId),
         result: 'Denied (RBAC)',
         details: `Role ${req.sessionUser?.role} cannot alter RBAC role assignments.`,
       });
@@ -979,35 +1769,39 @@ apiRouter.patch(
       return;
     }
 
-    const member = mockStore.rbacMembers.find((m) => m.id === req.params.memberId);
-    if (!member) {
+    const members = await repository.listRbacMembers();
+    const existing = members.find((m) => m.id === req.params.memberId);
+    if (!existing) {
       res.status(404).json({ error: 'RBAC user record not found.' });
       return;
     }
 
-    const newRole = req.body?.role as AdminRole;
+    const parsed = parseBody(updateRbacSchema, req, res);
+    if (!parsed) return;
+
     if (
-      newRole !== 'Global Update Administrator' &&
-      newRole !== 'Intune Policy Operator' &&
-      newRole !== 'Compliance Auditor'
+      !(await enforceWriteSafeguards(req, res, 'RBAC', existing.email, 'Modify RBAC Role', {
+        allowInLiveGraphGovernance: true,
+      }))
     ) {
-      res.status(400).json({ error: 'Invalid RBAC role specified.' });
       return;
     }
 
-    if (!enforceWriteSafeguards(req, res, 'RBAC', member.email, 'Modify RBAC Role')) return;
+    const oldRole = existing.role;
+    const updated = await repository.updateRbacMemberRole(existing.id, parsed.role);
+    if (!updated) {
+      res.status(404).json({ error: 'RBAC user record not found.' });
+      return;
+    }
 
-    const oldRole = member.role;
-    member.role = newRole;
-
-    appendAuditLog(req, {
+    await appendAuditLog(req, {
       action: 'Updated RBAC Role Assignment',
       targetType: 'RBAC',
-      targetName: member.email,
+      targetName: updated.email,
       result: 'Success',
-      details: `Changed role from ${oldRole} to ${newRole}.`,
+      details: `Changed role from ${oldRole} to ${parsed.role}.`,
     });
 
-    res.json({ member, meta: buildMeta() });
+    res.json({ member: updated, meta: await buildMeta() });
   }
 );

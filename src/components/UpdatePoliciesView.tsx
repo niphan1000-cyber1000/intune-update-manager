@@ -1,11 +1,13 @@
 import {
   AlertTriangle,
   Check,
+  ClipboardCheck,
   Cpu,
   Layers,
   Pause,
   Play,
   Plus,
+  RotateCcw,
   Shield,
   Sliders,
 } from 'lucide-react';
@@ -13,6 +15,7 @@ import React, { useEffect, useState } from 'react';
 import type {
   AdminRole,
   DeploymentGroupType,
+  PolicyChangeRequest,
   UpdateRingPolicy,
 } from '../../server/types';
 import { apiClient, ApiError, type PoliciesResponse } from '../services/apiClient';
@@ -25,7 +28,7 @@ interface UpdatePoliciesViewProps {
   onDataChanged: () => void;
 }
 
-type PolicyTab = 'rings' | 'feature' | 'quality' | 'drivers';
+type PolicyTab = 'rings' | 'feature' | 'quality' | 'drivers' | 'governance';
 
 interface PendingAction {
   title: string;
@@ -224,6 +227,7 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
               { id: 'feature', label: 'Feature Updates', icon: Sliders },
               { id: 'quality', label: 'Quality Updates', icon: Shield },
               { id: 'drivers', label: 'Driver Updates', icon: Cpu },
+              { id: 'governance', label: 'Change Approvals', icon: ClipboardCheck },
             ] as const
           ).map((tab) => {
             const Icon = tab.icon;
@@ -837,6 +841,145 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
                   ))}
                 </tbody>
               </table>
+            </div>
+          )}
+
+          {/* TAB 5: CHANGE REQUESTS & APPROVAL GOVERNANCE */}
+          {activeTab === 'governance' && (
+            <div className="space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="text-xs text-slate-600 dark:text-slate-400">
+                  Policy Change Lifecycle: Create Request &rarr; Impact Analysis &rarr; Independent Approval &rarr; Idempotent Deployment &rarr; Versioned Rollback
+                </div>
+                {canWrite && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActionError(null);
+                      setPendingAction({
+                        title: 'Submit Policy Change Request (Production Ring)',
+                        description:
+                          'Create a governed Change Request to set Production Ring Quality Deferral to 3 days and Feature Deferral to 0 days.',
+                        impactSummary:
+                          'Affects 16 Production endpoints via Intune WUfB Ring API. Requires independent Global Update Administrator approval before deployment.',
+                        confirmLabel: 'Submit Change Request',
+                        run: async () => {
+                          await apiClient.createChangeRequest({
+                            title: 'Tighten Production Quality Deferral to 3 Days',
+                            changeType: 'Modify Update Ring',
+                            targetPolicyId: 'ring-prod',
+                            targetPolicyName: 'Production Ring — General Fleet',
+                            deploymentGroup: 'Production',
+                            payload: { qualityUpdateDeferralDays: 3, featureUpdateDeferralDays: 0 },
+                          });
+                        },
+                      });
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-sky-700 hover:bg-sky-800 rounded whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    New Change Request
+                  </button>
+                )}
+              </div>
+
+              <div className="rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
+                {data.changeRequests.map((cr: PolicyChangeRequest) => (
+                  <div key={cr.id} className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 text-xs">
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">{cr.id}</span>
+                        <span className="text-slate-400">&middot;</span>
+                        <span className="font-medium text-sky-700 dark:text-sky-400">{cr.status}</span>
+                        <span className="text-slate-400">&middot;</span>
+                        <span className="text-slate-600 dark:text-slate-400">{cr.changeType}</span>
+                        <span className="text-slate-400">&middot;</span>
+                        <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                          Impact: {cr.impact.affectedDevicesCount} devices ({cr.impact.targetGroup})
+                        </span>
+                      </div>
+                      <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">{cr.title}</div>
+                      <div className="text-slate-600 dark:text-slate-400">
+                        Target: {cr.targetPolicyName} &middot; Requested by {cr.requestedByName} ({cr.requestedByEmail})
+                      </div>
+                      {cr.rollbackNotes && (
+                        <div className="text-amber-700 dark:text-amber-400 pt-1">{cr.rollbackNotes}</div>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {cr.status === 'Pending Approval' && userRole === 'Global Update Administrator' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActionError(null);
+                            setPendingAction({
+                              title: 'Approve Policy Change Request',
+                              description: `Approve "${cr.title}" (${cr.id}) for deployment to ${cr.impact.affectedDevicesCount} endpoints?`,
+                              impactSummary: `API Plane: ${cr.impact.apiPlane}. Dual-control audit record will be stamped.`,
+                              confirmLabel: 'Approve Request',
+                              run: async () => {
+                                await apiClient.approveChangeRequest(
+                                  cr.id,
+                                  'Approved',
+                                  'Approved via Change Governance board.',
+                                  true
+                                );
+                              },
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 rounded whitespace-nowrap"
+                        >
+                          <Check className="w-3.5 h-3.5" /> Approve
+                        </button>
+                      )}
+
+                      {cr.status === 'Approved' && canWrite && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActionError(null);
+                            const idempotencyKey = `deploy-${cr.id}-${Date.now()}`;
+                            setPendingAction({
+                              title: 'Deploy Approved Change Request',
+                              description: `Apply "${cr.title}" (${cr.id}) with Idempotency-Key protection?`,
+                              impactSummary: `Updates ${cr.targetPolicyName} and snapshots immutable Policy Version history.`,
+                              confirmLabel: 'Deploy Change',
+                              run: async () => {
+                                await apiClient.deployChangeRequest(cr.id, idempotencyKey);
+                              },
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-sky-700 hover:bg-sky-800 rounded whitespace-nowrap"
+                        >
+                          <Play className="w-3.5 h-3.5" /> Deploy
+                        </button>
+                      )}
+
+                      {cr.status === 'Deployed' && userRole === 'Global Update Administrator' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActionError(null);
+                            setPendingAction({
+                              title: 'Rollback Intune Policy Configuration',
+                              description: `Revert ${cr.targetPolicyName} configuration back to pre-change snapshot? (Note: already-installed Windows OS patches are not uninstalled automatically.)`,
+                              impactSummary: `Reverts Intune ring settings for ${cr.impact.targetGroup} and records new Policy Version.`,
+                              confirmLabel: 'Rollback Configuration',
+                              run: async () => {
+                                await apiClient.rollbackChangeRequest(cr.id);
+                              },
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700 rounded hover:bg-amber-50 dark:hover:bg-amber-900/30 whitespace-nowrap"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" /> Rollback Config
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
         </>

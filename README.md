@@ -103,12 +103,24 @@ As Microsoft warns, targeting the same Entra ID group with non-zero Ring feature
 
 ---
 
-## Local Development
+## Phase 0 Documentation & Governance
+
+Full architecture blueprints, ADRs, PRD, and security design documents live under `docs/`:
+- `docs/architecture/architecture-blueprint.md`
+- `docs/architecture/repository-structure.md`
+- `docs/adr/ADR-0001-api-plane-separation.md` through `ADR-0005-policy-change-approval-governance.md`
+- `docs/prd/intune-update-manager-prd.md`
+- `docs/security/security-design.md`
+
+---
+
+## Local Development & Verification
 
 ```bash
 npm install
-npm run dev       # Starts Express API + Vite React dev server on http://localhost:3000
+npm run dev       # Starts hardened Express API + Vite React dev server on http://localhost:3000
 npm run lint      # Runs TypeScript type-check (tsc --noEmit)
+npm test          # Runs Vitest unit & Supertest security integration tests
 npm run build     # Builds production frontend bundle
-npm start         # Runs production server
+npm start         # Runs production TypeScript server via tsx
 ```

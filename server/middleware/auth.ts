@@ -1,28 +1,35 @@
 import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { mockStore } from '../data/mockIntuneStore.ts';
+import { repository } from '../db/repository.ts';
 import type { AdminRole, SessionUser } from '../types.ts';
 
 /**
- * Server-side session & RBAC enforcement middleware.
- * Tokens are HMAC-SHA256 signed with process.env.SESSION_SECRET (or ephemeral in-memory randomBytes).
- * Browser clients hold tokens in JS memory only and pass them via Authorization: Bearer.
+ * Server-side session, scrypt credential verification, CSRF origin checks, & RBAC middleware.
+ * Sessions persist via repository (PostgreSQL user_sessions when DATABASE_URL is configured).
  */
 
-const SIGNING_KEY =
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
-    ? process.env.SESSION_SECRET
-    : crypto.randomBytes(32).toString('hex');
+const EPHEMERAL_DEV_SIGNING_KEY = crypto.randomBytes(32).toString('hex');
 
-interface SessionRecord {
-  user: SessionUser;
-  issuedAt: number;
-  expiresAt: number;
+export const SESSION_COOKIE_NAME = 'intune_um_session';
+
+export function isSessionSecretValidForProduction(): boolean {
+  const secret = process.env.SESSION_SECRET?.trim() ?? '';
+  return secret.length >= 32;
 }
 
-const activeSessions = new Map<string, SessionRecord>();
+function resolveSigningKey(): string {
+  const configured = process.env.SESSION_SECRET?.trim() ?? '';
+  if (process.env.NODE_ENV === 'production') {
+    if (configured.length < 32) {
+      throw new Error('SESSION_SECRET must be set to at least 32 characters in production.');
+    }
+    return configured;
+  }
+  return configured.length >= 16 ? configured : EPHEMERAL_DEV_SIGNING_KEY;
+}
 
-const ROLE_SCOPES: Record<AdminRole, string[]> = {
+export const ROLE_SCOPES: Record<AdminRole, string[]> = {
   'Global Update Administrator': [
     'DeviceManagementManagedDevices.Read.All',
     'DeviceManagementConfiguration.ReadWrite.All',
@@ -44,17 +51,54 @@ const ROLE_SCOPES: Record<AdminRole, string[]> = {
   ],
 };
 
-function signToken(sessionId: string): string {
-  const mac = crypto.createHmac('sha256', SIGNING_KEY).update(sessionId).digest('hex');
+export function isDemoModeAllowed(): boolean {
+  const isProd = process.env.NODE_ENV === 'production';
+  const demoFlag = (process.env.ENABLE_DEMO_AUTH || 'true').toLowerCase() !== 'false';
+  const dataSource = (process.env.INTUNE_DATA_SOURCE || 'mock').toLowerCase();
+  return !isProd && demoFlag && dataSource !== 'graph';
+}
+
+export function hashPasscode(passcode: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(passcode, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPasscodeHash(passcode: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  if (!salt || !keyHex) return false;
+  const derived = crypto.scryptSync(passcode, salt, 64);
+  const storedBuf = Buffer.from(keyHex, 'hex');
+  if (derived.length !== storedBuf.length) return false;
+  return crypto.timingSafeEqual(derived, storedBuf);
+}
+
+export function verifyPlaintextSecretConstantTime(input: string, expected: string): boolean {
+  const a = crypto.createHash('sha256').update(input).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function signSessionId(sessionId: string): string {
+  const key = resolveSigningKey();
+  const mac = crypto.createHmac('sha256', key).update(sessionId).digest('hex');
   return `${sessionId}.${mac}`;
 }
 
-function verifyToken(token: string): string | null {
+function verifySignedToken(token: string): string | null {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [sessionId, receivedMac] = parts;
   if (!sessionId || !receivedMac) return null;
-  const expectedMac = crypto.createHmac('sha256', SIGNING_KEY).update(sessionId).digest('hex');
+  let key: string;
+  try {
+    key = resolveSigningKey();
+  } catch {
+    return null;
+  }
+  const expectedMac = crypto.createHmac('sha256', key).update(sessionId).digest('hex');
   const receivedBuf = Buffer.from(receivedMac, 'utf8');
   const expectedBuf = Buffer.from(expectedMac, 'utf8');
   if (receivedBuf.length !== expectedBuf.length) return null;
@@ -62,78 +106,157 @@ function verifyToken(token: string): string | null {
   return sessionId;
 }
 
-export function createSessionForMember(memberId: string): { token: string; user: SessionUser } {
-  const member = mockStore.rbacMembers.find((m) => m.id === memberId) ?? mockStore.rbacMembers[0];
+export async function createSessionForUser(user: SessionUser): Promise<{ token: string; user: SessionUser }> {
   const sessionId = crypto.randomBytes(24).toString('hex');
+  const expiresAtMs = Date.now() + 8 * 60 * 60 * 1000;
+  await repository.saveSession(sessionId, user, expiresAtMs);
+  return { token: signSessionId(sessionId), user };
+}
+
+export async function createLeastPrivilegeDemoSession(): Promise<{ token: string; user: SessionUser }> {
+  const members = await repository.listRbacMembers();
+  const auditor = members.find((m) => m.role === 'Compliance Auditor') ?? mockStore.rbacMembers[2];
   const user: SessionUser = {
-    id: member.id,
-    displayName: member.displayName,
-    email: member.email,
-    role: member.role,
+    id: auditor.id,
+    displayName: auditor.displayName,
+    email: auditor.email,
+    role: 'Compliance Auditor',
     tenantName: 'Contoso Enterprise Thailand (Demo Tenant)',
     tenantId: '4f29a812-demo-4b7c-9e10-contosoth001',
     authMode: 'demo-session',
-    scopes: ROLE_SCOPES[member.role],
+    scopes: ROLE_SCOPES['Compliance Auditor'],
   };
-
-  const now = Date.now();
-  activeSessions.set(sessionId, {
-    user,
-    issuedAt: now,
-    expiresAt: now + 8 * 60 * 60 * 1000,
-  });
-
-  return { token: signToken(sessionId), user };
+  return createSessionForUser(user);
 }
 
-export function revokeSession(token: string | undefined): void {
+export async function revokeSessionToken(token: string | undefined): Promise<void> {
   if (!token) return;
-  const sessionId = verifyToken(token);
+  const sessionId = verifySignedToken(token);
   if (sessionId) {
-    activeSessions.delete(sessionId);
+    await repository.revokeSession(sessionId);
   }
 }
 
 export interface AuthenticatedRequest extends Request {
   sessionUser?: SessionUser;
   sessionToken?: string;
+  usedCookieAuth?: boolean;
+  correlationId?: string;
 }
 
-export function extractBearerToken(req: Request): string | undefined {
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const rawVal = part.slice(idx + 1).trim();
+    try {
+      out[key] = decodeURIComponent(rawVal);
+    } catch {
+      out[key] = rawVal;
+    }
+  }
+  return out;
+}
+
+export function extractSessionToken(req: Request): { token?: string; fromCookie: boolean } {
   const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return undefined;
-  return authHeader.slice(7).trim();
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    return { token: authHeader.slice(7).trim(), fromCookie: false };
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  if (cookies[SESSION_COOKIE_NAME]) {
+    return { token: cookies[SESSION_COOKIE_NAME], fromCookie: true };
+  }
+  return { fromCookie: false };
 }
 
-export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
-  const token = extractBearerToken(req);
+export function setSessionCookie(res: Response, token: string): void {
+  const isHttps = process.env.NODE_ENV === 'production' || Boolean(process.env.APP_URL?.startsWith('https://'));
+  res.cookie(SESSION_COOKIE_NAME, token, {
+    httpOnly: true,
+    secure: isHttps,
+    sameSite: isHttps ? 'none' : 'lax',
+    partitioned: isHttps,
+    maxAge: 8 * 60 * 60 * 1000,
+    path: '/',
+  });
+}
+
+export function clearSessionCookie(res: Response): void {
+  res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
+}
+
+export function verifyCsrfOnMutation(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    next();
+    return;
+  }
+
+  // Determine cookie usage directly from headers/cookies so router-level CSRF works before requireAuth runs
+  const { fromCookie } = extractSessionToken(req);
+  const origin = req.headers.origin;
+  const expectedHost = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0].trim();
+
+  let originMatches = false;
+  if (origin && expectedHost) {
+    try {
+      originMatches = new URL(origin).host === expectedHost;
+    } catch {
+      originMatches = false;
+    }
+  }
+
+  // Always block explicit cross-origin mutation attempts even before session extraction
+  if (origin && !originMatches) {
+    res.status(403).json({
+      error: 'CSRF validation failed: cross-origin state-changing request rejected.',
+      code: 'CSRF_ORIGIN_MISMATCH',
+    });
+    return;
+  }
+
+  // When cookie-authenticated (without Bearer token), require same-origin OR explicit X-Requested-With header
+  if (fromCookie) {
+    const hasCustomHeader = Boolean(req.headers['x-requested-with']);
+    if (!hasCustomHeader && !originMatches) {
+      res.status(403).json({
+        error: 'CSRF validation failed on cookie-authenticated state-changing request.',
+        code: 'CSRF_VALIDATION_FAILED',
+      });
+      return;
+    }
+  }
+
+  next();
+}
+
+export async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+  const { token, fromCookie } = extractSessionToken(req);
   if (!token) {
     res.status(401).json({ error: 'Authentication required. Please sign in to continue.' });
     return;
   }
 
-  const sessionId = verifyToken(token);
+  const sessionId = verifySignedToken(token);
   if (!sessionId) {
     res.status(401).json({ error: 'Invalid session signature.' });
     return;
   }
 
-  const record = activeSessions.get(sessionId);
+  const record = await repository.getSession(sessionId);
   if (!record || record.expiresAt < Date.now()) {
-    if (sessionId) activeSessions.delete(sessionId);
-    res.status(401).json({ error: 'Session expired. Please sign in again.' });
+    if (sessionId) await repository.revokeSession(sessionId);
+    res.status(401).json({ error: 'Session expired or revoked. Please sign in again.' });
     return;
-  }
-
-  // Refresh role in case RBAC assignment changed
-  const latestMember = mockStore.rbacMembers.find((m) => m.id === record.user.id);
-  if (latestMember && latestMember.role !== record.user.role) {
-    record.user.role = latestMember.role;
-    record.user.scopes = ROLE_SCOPES[latestMember.role];
   }
 
   req.sessionUser = record.user;
   req.sessionToken = token;
+  req.usedCookieAuth = fromCookie;
   next();
 }
 

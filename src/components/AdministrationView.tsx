@@ -4,6 +4,7 @@ import {
   History,
   KeyRound,
   Lock,
+  RefreshCw,
   Search,
   Settings,
   Shield,
@@ -18,14 +19,19 @@ import type {
   SessionUser,
   SystemSettings,
 } from '../../server/types';
-import { apiClient, ApiError, type SystemStatusResponse } from '../services/apiClient';
+import {
+  apiClient,
+  ApiError,
+  type AdminBootstrapStatus,
+  type SystemStatusResponse,
+} from '../services/apiClient';
 import { ConfirmActionModal } from './ConfirmActionModal';
 import { UpdateStatusText } from './StatusIndicator';
 
 interface AdministrationViewProps {
   sessionUser: SessionUser;
   onSettingsChanged: (settings: SystemSettings) => void;
-  onSwitchProfile: (memberId: string) => Promise<void>;
+  onSessionElevated: (user: SessionUser) => void;
 }
 
 type AdminTab = 'entra' | 'rbac' | 'audit' | 'settings';
@@ -33,14 +39,19 @@ type AdminTab = 'entra' | 'rbac' | 'audit' | 'settings';
 export const AdministrationView: React.FC<AdministrationViewProps> = ({
   sessionUser,
   onSettingsChanged,
-  onSwitchProfile,
+  onSessionElevated,
 }) => {
   const [activeTab, setActiveTab] = useState<AdminTab>('entra');
   const [sysStatus, setSysStatus] = useState<SystemStatusResponse | null>(null);
+  const [bootstrap, setBootstrap] = useState<AdminBootstrapStatus | null>(null);
   const [members, setMembers] = useState<RbacMember[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [auditSearch, setAuditSearch] = useState('');
   const [auditResultFilter, setAuditResultFilter] = useState('all');
+
+  const [passcodeInput, setPasscodeInput] = useState('');
+  const [selectedElevationRole, setSelectedElevationRole] = useState<AdminRole>('Global Update Administrator');
+  const [authBusy, setAuthBusy] = useState(false);
 
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [pendingRoleChange, setPendingRoleChange] = useState<{
@@ -51,14 +62,17 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
   const [roleError, setRoleError] = useState<string | null>(null);
 
   const isGlobalAdmin = sessionUser.role === 'Global Update Administrator';
+  const canSyncOrProbe = isGlobalAdmin || sessionUser.role === 'Intune Policy Operator';
 
   const loadAll = async () => {
-    const [statusRes, rbacRes, logsRes] = await Promise.all([
+    const [statusRes, bootstrapRes, rbacRes, logsRes] = await Promise.all([
       apiClient.getSystemStatus(),
+      apiClient.getAdminBootstrapStatus(),
       apiClient.getRbacMembers(),
       apiClient.getAuditLogs({ search: auditSearch, result: auditResultFilter }),
     ]);
     setSysStatus(statusRes);
+    setBootstrap(bootstrapRes);
     setMembers(rbacRes.members);
     setAuditLogs(logsRes.logs);
   };
@@ -90,6 +104,73 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
     }
   };
 
+  const handleClaimAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthBusy(true);
+    setNotice(null);
+    try {
+      const res = await apiClient.claimSandboxAdmin(passcodeInput);
+      setPasscodeInput('');
+      onSessionElevated(res.user);
+      setNotice({ type: 'success', text: 'Sandbox Admin passcode claimed. Session elevated to Global Update Administrator.' });
+      await loadAll();
+    } catch (err) {
+      setNotice({ type: 'error', text: err instanceof ApiError ? err.message : 'Unable to claim admin passcode.' });
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleElevateSession = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthBusy(true);
+    setNotice(null);
+    try {
+      const res = await apiClient.elevateSession({
+        passcode: passcodeInput,
+        targetRole: selectedElevationRole,
+      });
+      setPasscodeInput('');
+      onSessionElevated(res.user);
+      setNotice({ type: 'success', text: `Session elevated to ${res.user.role}.` });
+      await loadAll();
+    } catch (err) {
+      setNotice({ type: 'error', text: err instanceof ApiError ? err.message : 'Elevation failed.' });
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleTriggerSync = async () => {
+    setNotice(null);
+    try {
+      const res = await apiClient.triggerSync();
+      setNotice({
+        type: 'success',
+        text: `Sync job ${res.job.id} finished (${res.job.status}: ${res.job.devicesSynced} devices).`,
+      });
+      await loadAll();
+    } catch (err) {
+      setNotice({ type: 'error', text: err instanceof ApiError ? err.message : 'Sync failed.' });
+    }
+  };
+
+  const handleProbeGraph = async () => {
+    setNotice(null);
+    try {
+      const res = await apiClient.probeGraphConnectivity();
+      setNotice({
+        type: res.connected ? 'success' : 'error',
+        text: res.connected
+          ? 'Microsoft Graph connectivity probe succeeded.'
+          : `Graph probe inactive: ${res.graph.connectionHealth.lastError || 'Entra credentials not set.'}`,
+      });
+      await loadAll();
+    } catch (err) {
+      setNotice({ type: 'error', text: err instanceof ApiError ? err.message : 'Probe failed.' });
+    }
+  };
+
   const confirmRbacUpdate = async () => {
     if (!pendingRoleChange) return;
     setRoleLoading(true);
@@ -117,15 +198,15 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
             Administration &amp; Governance
           </h1>
           <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-            Microsoft Entra ID integration status, RBAC role governance, immutable audit logs, and read-only safeguards.
+            Microsoft Entra ID OIDC SSO, Graph sync health, RBAC verification, immutable audit logs, and read-only safeguards.
           </p>
         </div>
 
         <div className="inline-flex items-center p-1 rounded bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-x-auto">
           {(
             [
-              { id: 'entra', label: 'Entra ID & Graph', icon: Cloud },
-              { id: 'rbac', label: 'RBAC Roles', icon: Users },
+              { id: 'entra', label: 'Entra ID & Sync', icon: Cloud },
+              { id: 'rbac', label: 'RBAC & Elevation', icon: Users },
               { id: 'audit', label: 'Audit Logs', icon: History },
               { id: 'settings', label: 'Settings', icon: Settings },
             ] as const
@@ -165,7 +246,7 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
         </div>
       )}
 
-      {/* TAB 1: MICROSOFT ENTRA ID & GRAPH API */}
+      {/* TAB 1: MICROSOFT ENTRA ID, GRAPH HEALTH & SYNC WORKER */}
       {activeTab === 'entra' && sysStatus && (
         <div className="space-y-5">
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -180,36 +261,104 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
                   : 'Phase 2/3: Live Microsoft Graph API'}
               </div>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                Clearly separated from live tenant telemetry until server environment variables are configured.
+                Circuit Breaker: <span className="font-mono">{sysStatus.graph.connectionHealth.circuitBreakerState}</span>
               </p>
             </div>
 
             <div className="p-4 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
               <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-                <span>Entra ID Confidential Client</span>
+                <span>Granular Graph Readiness</span>
                 <KeyRound className="w-4 h-4 text-slate-500" />
               </div>
-              <div className="mt-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                {sysStatus.graph.entraConfigured ? 'Server Env Configured' : 'Not Connected (Server Env Only)'}
+              <div className="mt-2 grid grid-cols-2 gap-1 text-[11px] font-mono">
+                <span>configured: {String(sysStatus.graph.connectionHealth.configured)}</span>
+                <span>authenticated: {String(sysStatus.graph.connectionHealth.authenticated)}</span>
+                <span>connected: {String(sysStatus.graph.connectionHealth.connected)}</span>
+                <span>healthy: {String(sysStatus.graph.connectionHealth.healthy)}</span>
               </div>
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono">
-                {sysStatus.graph.tenantIdMasked ? `Tenant: ${sysStatus.graph.tenantIdMasked}` : 'AZURE_TENANT_ID / CLIENT_SECRET unset'}
-              </p>
             </div>
 
             <div className="p-4 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
               <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-                <span>PostgreSQL Persistence</span>
+                <span>System of Record</span>
                 <Database className="w-4 h-4 text-slate-500" />
               </div>
               <div className="mt-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                {sysStatus.graph.databaseConfigured ? 'DATABASE_URL Connected' : 'In-Memory Sandbox (Schema Ready)'}
+                {sysStatus.graph.storageMode === 'postgresql'
+                  ? 'PostgreSQL Connected'
+                  : 'In-Memory Preview Store'}
               </div>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono">
-                SQL schema provided at server/db/schema.sql
+                Last synced: {sysStatus.sync.lastSyncedAt ? new Date(sysStatus.sync.lastSyncedAt).toLocaleString('en-GB') : 'Not yet synced'}
               </p>
             </div>
           </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            {bootstrap?.entraSsoConfigured && (
+              <a
+                href="/api/auth/entra/login"
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-sky-700 hover:bg-sky-800 rounded"
+              >
+                <KeyRound className="w-3.5 h-3.5" /> Sign In with Microsoft Entra ID SSO
+              </a>
+            )}
+            {canSyncOrProbe && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleProbeGraph}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  Probe Graph Connectivity
+                </button>
+                <button
+                  type="button"
+                  onClick={handleTriggerSync}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" /> Run Manual Device Sync
+                </button>
+              </>
+            )}
+          </div>
+
+          {/* Sync Job History */}
+          <section className="rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800">
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Device &amp; Policy Synchronization Jobs
+              </h2>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-slate-600 dark:text-slate-400 font-medium">
+                    <th className="py-2.5 px-4">Job ID</th>
+                    <th className="py-2.5 px-4">Type</th>
+                    <th className="py-2.5 px-4">Status</th>
+                    <th className="py-2.5 px-4 text-right">Devices / Policies / Pages</th>
+                    <th className="py-2.5 px-4">Completed</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {sysStatus.sync.recentJobs.map((job) => (
+                    <tr key={job.id}>
+                      <td className="py-2.5 px-4 font-mono text-slate-900 dark:text-slate-100">{job.id}</td>
+                      <td className="py-2.5 px-4 text-slate-700 dark:text-slate-300">{job.syncType}</td>
+                      <td className="py-2.5 px-4 font-medium text-slate-800 dark:text-slate-200">{job.status}</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                        {job.devicesSynced} / {job.policiesSynced} / {job.pagesFetched}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono text-slate-500 dark:text-slate-400">
+                        {job.completedAt ? new Date(job.completedAt).toLocaleString('en-GB') : 'In progress'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
 
           {/* Least-Privilege Scopes Table */}
           <section className="rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
@@ -217,9 +366,6 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 Microsoft Graph Least-Privilege Permission Architecture
               </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                All OAuth 2.0 / MSAL tokens are requested strictly by the Node.js backend—no Microsoft secrets ever enter browser code.
-              </p>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
@@ -246,75 +392,102 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
               </table>
             </div>
           </section>
+        </div>
+      )}
 
-          {/* Graph API Endpoints Reference */}
-          <section className="rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800">
+      {/* TAB 2: RBAC & SANDBOX ADMIN ELEVATION */}
+      {activeTab === 'rbac' && (
+        <div className="space-y-5">
+          {bootstrap?.demoAllowed && (
+            <section className="p-5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Preview Session Security &amp; Role Elevation
+                  </h2>
+                  <p className="text-slate-600 dark:text-slate-400 mt-0.5">
+                    Preview sessions start as least-privilege <strong>Compliance Auditor</strong>. Claim or verify the
+                    server-hashed Sandbox Admin passcode to elevate privileges.
+                  </p>
+                </div>
+                <span className="font-medium text-sky-700 dark:text-sky-400">
+                  Current: {sessionUser.role}
+                </span>
+              </div>
+
+              {!bootstrap.envPasscodeConfigured && !bootstrap.claimed ? (
+                <form onSubmit={handleClaimAdmin} className="flex flex-wrap items-center gap-2.5 pt-1">
+                  <input
+                    required
+                    type="password"
+                    minLength={8}
+                    value={passcodeInput}
+                    onChange={(e) => setPasscodeInput(e.target.value)}
+                    placeholder="Choose initial Sandbox Admin passcode (min 8 chars)"
+                    className="w-72 px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  />
+                  <button
+                    type="submit"
+                    disabled={authBusy}
+                    className="px-3.5 py-1.5 bg-sky-700 hover:bg-sky-800 text-white font-medium rounded disabled:opacity-50"
+                  >
+                    {authBusy ? 'Claiming...' : 'Claim Sandbox Admin'}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleElevateSession} className="flex flex-wrap items-center gap-2.5 pt-1">
+                  <select
+                    value={selectedElevationRole}
+                    onChange={(e) => setSelectedElevationRole(e.target.value as AdminRole)}
+                    aria-label="Target elevation role"
+                    className="px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="Global Update Administrator">Global Update Administrator</option>
+                    <option value="Intune Policy Operator">Intune Policy Operator</option>
+                    <option value="Compliance Auditor">Compliance Auditor</option>
+                  </select>
+                  <input
+                    required
+                    type="password"
+                    value={passcodeInput}
+                    onChange={(e) => setPasscodeInput(e.target.value)}
+                    placeholder="Enter Sandbox Admin passcode"
+                    className="w-60 px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  />
+                  <button
+                    type="submit"
+                    disabled={authBusy}
+                    className="px-3.5 py-1.5 bg-sky-700 hover:bg-sky-800 text-white font-medium rounded disabled:opacity-50"
+                  >
+                    {authBusy ? 'Verifying...' : 'Elevate Role'}
+                  </button>
+                </form>
+              )}
+            </section>
+          )}
+
+          <div className="rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Microsoft Graph API Plane Mapping
+                Role-Based Access Control (RBAC) Directory
               </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Separates Intune Device Management endpoints from Windows Update for Business Deployment Service endpoints to prevent overlapping policy overwrites.
-              </p>
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                Active Session: <span className="text-sky-700 dark:text-sky-400">{sessionUser.role}</span>
+              </span>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-slate-600 dark:text-slate-400 font-medium">
-                    <th className="py-2.5 px-4 whitespace-nowrap">Module</th>
-                    <th className="py-2.5 px-4 whitespace-nowrap">API Plane</th>
-                    <th className="py-2.5 px-4 whitespace-nowrap">Method</th>
-                    <th className="py-2.5 px-4">Endpoint</th>
+                    <th className="py-2.5 px-4">Administrator</th>
+                    <th className="py-2.5 px-4">Department</th>
+                    <th className="py-2.5 px-4">Entra Object ID</th>
+                    <th className="py-2.5 px-4">Assigned Role</th>
+                    <th className="py-2.5 px-4">MFA</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {sysStatus.graph.graphEndpoints.map((ep) => (
-                    <tr key={ep.endpoint}>
-                      <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">{ep.module}</td>
-                      <td className="py-2.5 px-4 text-slate-700 dark:text-slate-300 whitespace-nowrap">{ep.apiPlane}</td>
-                      <td className="py-2.5 px-4 font-mono text-sky-700 dark:text-sky-400 whitespace-nowrap">{ep.method}</td>
-                      <td className="py-2.5 px-4 font-mono text-[11px] text-slate-600 dark:text-slate-400">{ep.endpoint}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </section>
-        </div>
-      )}
-
-      {/* TAB 2: RBAC MANAGEMENT */}
-      {activeTab === 'rbac' && (
-        <div className="rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div>
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Role-Based Access Control (RBAC) Directory
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Switch active demo persona to test server-side RBAC enforcement across Policy and Administration routes.
-              </p>
-            </div>
-            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-              Current Session: <span className="text-sky-700 dark:text-sky-400">{sessionUser.role}</span>
-            </span>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-slate-600 dark:text-slate-400 font-medium">
-                  <th className="py-2.5 px-4">Administrator</th>
-                  <th className="py-2.5 px-4">Department</th>
-                  <th className="py-2.5 px-4">Entra Object ID</th>
-                  <th className="py-2.5 px-4">Assigned Role</th>
-                  <th className="py-2.5 px-4">MFA</th>
-                  <th className="py-2.5 px-4 text-right">Test Persona</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {members.map((m) => {
-                  const isCurrent = m.id === sessionUser.id;
-                  return (
+                  {members.map((m) => (
                     <tr key={m.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
                       <td className="py-3 px-4 whitespace-nowrap">
                         <div className="font-medium text-slate-900 dark:text-slate-100">{m.displayName}</div>
@@ -349,24 +522,11 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
                       <td className="py-3 px-4 whitespace-nowrap text-emerald-700 dark:text-emerald-400 font-medium">
                         {m.mfaEnabled ? 'Enforced' : 'Pending'}
                       </td>
-                      <td className="py-3 px-4 text-right whitespace-nowrap">
-                        {isCurrent ? (
-                          <span className="font-medium text-sky-700 dark:text-sky-400">Active Session</span>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => onSwitchProfile(m.id)}
-                            className="px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 rounded hover:bg-slate-100 dark:hover:bg-slate-800"
-                          >
-                            Switch Session
-                          </button>
-                        )}
-                      </td>
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}
@@ -451,8 +611,8 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
                 <span>Read-Only Demonstration Safeguard</span>
               </div>
               <p className="text-xs text-slate-600 dark:text-slate-400 max-w-2xl">
-                When enabled, all policy creation, ring pausing, driver approvals, and deployment group changes are
-                strictly blocked at the backend API layer and logged for review. Disable only to test sandbox policy workflows.
+                When enabled, all policy mutations are blocked at the backend API layer. Elevate to Global Update
+                Administrator under RBAC &amp; Elevation to toggle this safeguard in sandbox mode.
               </p>
             </div>
             <button
@@ -476,7 +636,7 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
                 <span>Require Explicit Confirmation for Policy Changes</span>
               </div>
               <p className="text-xs text-slate-600 dark:text-slate-400 max-w-2xl">
-                Enforces an interactive confirmation gate and audit acknowledgement before any Intune ring or Graph deployment mutation is accepted.
+                Enforces an interactive confirmation gate and audit acknowledgement before any policy mutation is accepted.
               </p>
             </div>
             <button
@@ -489,62 +649,6 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
             >
               {sysStatus.settings.requireChangeConfirmation ? 'Enabled (Recommended)' : 'Disabled'}
             </button>
-          </div>
-
-          <div className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="space-y-1">
-              <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Automatic Intune vs. WUfB DS Policy Overlap Detection
-              </div>
-              <p className="text-xs text-slate-600 dark:text-slate-400 max-w-2xl">
-                Flags security groups targeted simultaneously by non-zero Ring Feature Deferrals and WUfB Deployment Service Feature Policies.
-              </p>
-            </div>
-            <button
-              type="button"
-              disabled={!isGlobalAdmin}
-              onClick={() => handleSettingUpdate({ autoDetectApiOverlap: !sysStatus.settings.autoDetectApiOverlap })}
-              className="px-3.5 py-1.5 text-xs font-medium border border-slate-300 dark:border-slate-700 rounded text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45 whitespace-nowrap"
-            >
-              {sysStatus.settings.autoDetectApiOverlap ? 'Enabled' : 'Disabled'}
-            </button>
-          </div>
-
-          <div className="p-5 grid grid-cols-1 md:grid-cols-2 gap-6 text-xs">
-            <div>
-              <label className="block font-semibold text-slate-900 dark:text-slate-100 mb-1">
-                Compliance SLA Target (%)
-              </label>
-              <div className="flex items-center gap-2">
-                <input
-                  type="number"
-                  min={50}
-                  max={100}
-                  disabled={!isGlobalAdmin}
-                  value={sysStatus.settings.complianceSlaTargetPercent}
-                  onChange={(e) => handleSettingUpdate({ complianceSlaTargetPercent: Number(e.target.value) })}
-                  className="w-24 px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-slate-900 dark:text-slate-100"
-                />
-                <span className="text-slate-500 dark:text-slate-400">Enterprise target percentage</span>
-              </div>
-            </div>
-            <div>
-              <label className="block font-semibold text-slate-900 dark:text-slate-100 mb-1">
-                Stale Device Check-In Threshold (days)
-              </label>
-              <div className="flex items-center gap-2">
-                <input
-                  type="number"
-                  min={14}
-                  max={180}
-                  disabled={!isGlobalAdmin}
-                  value={sysStatus.settings.staleDeviceThresholdDays}
-                  onChange={(e) => handleSettingUpdate({ staleDeviceThresholdDays: Number(e.target.value) })}
-                  className="w-24 px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-slate-900 dark:text-slate-100"
-                />
-                <span className="text-slate-500 dark:text-slate-400">Days before excluding from active bar</span>
-              </div>
-            </div>
           </div>
         </div>
       )}

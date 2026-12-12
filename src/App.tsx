@@ -26,9 +26,9 @@ import { ReportsView } from './components/ReportsView';
 import { UpdatePoliciesView } from './components/UpdatePoliciesView';
 import {
   apiClient,
+  ApiError,
   type ApiMeta,
   type DashboardOverviewResponse,
-  type ProfileSummary,
 } from './services/apiClient';
 
 type NavModule =
@@ -68,12 +68,12 @@ export function App() {
   >(undefined);
 
   const [sessionUser, setSessionUser] = useState<SessionUser | null>(null);
-  const [profiles, setProfiles] = useState<ProfileSummary[]>([]);
   const [apiMeta, setApiMeta] = useState<ApiMeta | null>(null);
   const [dashboardData, setDashboardData] = useState<DashboardOverviewResponse | null>(null);
   const [dashboardLoading, setDashboardLoading] = useState(true);
   const [unreadNotifications, setUnreadNotifications] = useState<number>(3);
   const [bootError, setBootError] = useState<string | null>(null);
+  const [requiresEntraSignIn, setRequiresEntraSignIn] = useState(false);
 
   // Sync Tailwind v4 .dark class on <html>
   useEffect(() => {
@@ -97,24 +97,36 @@ export function App() {
     }
   }, []);
 
-  const establishSession = useCallback(
-    async (memberId?: string) => {
+  const establishSession = useCallback(async () => {
+    try {
+      setBootError(null);
+      setRequiresEntraSignIn(false);
+      // 1. Check if already signed in via Entra ID HttpOnly cookie
       try {
-        setBootError(null);
-        const loginRes = await apiClient.demoLogin(memberId);
-        setSessionUser(loginRes.user);
-        setProfiles(loginRes.availableProfiles);
-        setApiMeta(loginRes.meta);
+        const existing = await apiClient.getSession();
+        setSessionUser(existing.user);
+        setApiMeta(existing.meta);
         await loadDashboard();
-      } catch (err) {
+        return;
+      } catch {
+        // Not signed in yet; try least-privilege demo preview session if permitted
+      }
+
+      const loginRes = await apiClient.demoLogin();
+      setSessionUser(loginRes.user);
+      setApiMeta(loginRes.meta);
+      await loadDashboard();
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'DEMO_AUTH_DISABLED') {
+        setRequiresEntraSignIn(true);
+      } else {
         setBootError(err instanceof Error ? err.message : 'Unable to connect to Intune Update Manager backend.');
       }
-    },
-    [loadDashboard]
-  );
+    }
+  }, [loadDashboard]);
 
   useEffect(() => {
-    establishSession('usr-001');
+    establishSession();
   }, [establishSession]);
 
   const handleNavigate = (
@@ -165,6 +177,33 @@ export function App() {
 
   const readOnlyActive = apiMeta?.readOnlyDemoMode ?? true;
 
+  if (requiresEntraSignIn) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-6">
+        <div className="max-w-md w-full p-6 rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-4">
+          <div className="flex items-center gap-2.5">
+            <span className="w-8 h-8 rounded bg-sky-700 text-white flex items-center justify-center shrink-0">
+              <ShieldCheck className="w-4 h-4" />
+            </span>
+            <div>
+              <h1 className="text-base font-semibold text-slate-900 dark:text-slate-100">Intune Update Manager</h1>
+              <p className="text-xs text-slate-500 dark:text-slate-400">Single-Tenant Enterprise Authentication</p>
+            </div>
+          </div>
+          <p className="text-xs text-slate-600 dark:text-slate-400">
+            Demo access is disabled in production mode. Sign in with your Microsoft Entra ID organizational account to continue.
+          </p>
+          <a
+            href="/api/auth/entra/login"
+            className="inline-flex items-center justify-center w-full px-4 py-2 text-xs font-medium text-white bg-sky-700 hover:bg-sky-800 rounded"
+          >
+            Sign In with Microsoft Entra ID
+          </a>
+        </div>
+      </div>
+    );
+  }
+
   if (bootError) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-6">
@@ -173,7 +212,7 @@ export function App() {
           <p className="text-xs text-slate-600 dark:text-slate-400">{bootError}</p>
           <button
             type="button"
-            onClick={() => establishSession('usr-001')}
+            onClick={() => establishSession()}
             className="px-4 py-2 text-xs font-medium text-white bg-sky-700 hover:bg-sky-800 rounded"
           >
             Retry Connection
@@ -194,13 +233,12 @@ export function App() {
         />
       )}
 
-      {/* Left Enterprise Sidebar (Microsoft Intune Admin Center inspired) */}
+      {/* Left Enterprise Sidebar */}
       <aside
         className={`fixed lg:sticky top-0 left-0 z-40 h-screen w-60 shrink-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 flex flex-col transition-transform duration-150 ${
           mobileNavOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
         }`}
       >
-        {/* Brand Header */}
         <div className="h-14 px-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">
           <button
             type="button"
@@ -224,7 +262,6 @@ export function App() {
           </button>
         </div>
 
-        {/* Navigation Links */}
         <nav className="flex-1 overflow-y-auto py-4 px-2.5 space-y-5" aria-label="Primary navigation">
           {navGroups.map((group) => (
             <div key={group.heading}>
@@ -267,31 +304,30 @@ export function App() {
           ))}
         </nav>
 
-        {/* Bottom Tenant & Persona Switcher */}
+        {/* Bottom Authenticated Principal Info & Elevation Link */}
         {sessionUser && (
-          <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2 text-xs shrink-0">
-            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-              {sessionUser.tenantName}
+          <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-1.5 text-xs shrink-0">
+            <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
+              {sessionUser.displayName}
             </div>
-            <select
-              aria-label="Switch active administrator role"
-              value={sessionUser.id}
-              onChange={(e) => establishSession(e.target.value)}
-              className="w-full px-2 py-1.5 text-xs rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200"
-            >
-              {profiles.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.displayName} ({p.role.replace('Global Update ', 'Admin: ')})
-                </option>
-              ))}
-            </select>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+              {sessionUser.role}
+            </div>
+            {sessionUser.role === 'Compliance Auditor' && apiMeta?.demoModeAllowed && (
+              <button
+                type="button"
+                onClick={() => handleNavigate('admin')}
+                className="text-[11px] font-medium text-sky-700 dark:text-sky-400 hover:underline text-left"
+              >
+                Elevate / Claim Sandbox Admin &rarr;
+              </button>
+            )}
           </div>
         )}
       </aside>
 
       {/* Main Content Workspace */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Top Bar Contract: Breadcrumbs left, crisp utility controls right */}
         <header className="sticky top-0 z-30 h-14 px-4 lg:px-6 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <button
@@ -316,7 +352,7 @@ export function App() {
               type="button"
               onClick={() => handleNavigate('admin')}
               className="hidden md:inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 hover:text-sky-700 dark:hover:text-sky-400 whitespace-nowrap"
-              title="Manage Read-Only safeguard and Microsoft Graph configuration"
+              title="Manage Read-Only safeguard, Sync Health, and Microsoft Graph configuration"
             >
               {readOnlyActive ? (
                 <Lock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
@@ -341,24 +377,27 @@ export function App() {
           </div>
         </header>
 
-        {/* Transparent Phase 1 Data Source Separation Banner */}
+        {/* Transparent Data Source & Freshness Banner */}
         {apiMeta && apiMeta.dataSource === 'mock-demo' && (
           <div className="px-4 lg:px-6 py-2 bg-slate-100 dark:bg-slate-900/80 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400">
             <span>
               <strong className="text-slate-800 dark:text-slate-200">Phase 1 Demonstration Dataset:</strong>{' '}
-              Simulated Windows fleet data is shown below (not connected to live Microsoft Intune).
+              Simulated Windows fleet data &middot; Storage:{' '}
+              <span className="font-mono">{apiMeta.storageMode}</span>
+              {apiMeta.lastSyncedAt && (
+                <> &middot; Last sync: <span className="font-mono">{new Date(apiMeta.lastSyncedAt).toLocaleTimeString('en-GB')}</span></>
+              )}
             </span>
             <button
               type="button"
               onClick={() => handleNavigate('admin')}
               className="font-medium text-sky-700 dark:text-sky-400 hover:underline whitespace-nowrap"
             >
-              View Entra ID &amp; Graph Integration Status &rarr;
+              View Entra ID, Sync &amp; RBAC Status &rarr;
             </button>
           </div>
         )}
 
-        {/* Active Module Viewport */}
         <main className="flex-1 p-4 lg:p-6 max-w-[1600px] w-full mx-auto">
           {activeModule === 'dashboard' && (
             <DashboardView
@@ -408,7 +447,10 @@ export function App() {
             <AdministrationView
               sessionUser={sessionUser}
               onSettingsChanged={handleSettingsChanged}
-              onSwitchProfile={establishSession}
+              onSessionElevated={(newUser) => {
+                setSessionUser(newUser);
+                loadDashboard();
+              }}
             />
           )}
         </main>

@@ -1,0 +1,1713 @@
+import crypto from 'crypto';
+import {
+  computeDeviceDistributionMetrics,
+  detectConflictsOnPolicies,
+  mockStore,
+} from '../data/mockIntuneStore.ts';
+import type {
+  AdminRole,
+  AuditLogEntry,
+  DeploymentGroup,
+  DeploymentGroupType,
+  DeviceUpdateHistoryItem,
+  DriverUpdatePolicy,
+  FeatureUpdatePolicy,
+  GraphSyncJob,
+  ManagedWindowsDevice,
+  NotificationAlert,
+  PolicyChangeRequest,
+  PolicyConflictWarning,
+  PolicyVersionRecord,
+  QualityUpdatePolicy,
+  RbacMember,
+  SessionUser,
+  SystemSettings,
+  UpdateRingPolicy,
+} from '../types.ts';
+import { getPool } from './pool.ts';
+
+/**
+ * Unified System-of-Record Repository
+ * Persists all enterprise entities to PostgreSQL via parameterized queries when DATABASE_URL is connected,
+ * and falls back cleanly to isolated in-memory preview state when running Phase 1 demos without a database.
+ */
+
+const previewChangeRequests: PolicyChangeRequest[] = [
+  {
+    id: 'cr-1001',
+    title: 'Align Production Ring Feature Deferral with 24H2 Feature Policy',
+    changeType: 'Modify Update Ring',
+    targetPolicyId: 'ring-prod',
+    targetPolicyName: 'Production Ring — General Fleet',
+    payload: { featureUpdateDeferralDays: 0 },
+    previousSnapshot: { featureUpdateDeferralDays: 30 },
+    impact: {
+      targetGroup: 'Production',
+      affectedDevicesCount: 16,
+      apiPlane: 'Intune WUfB Ring API',
+      conflictDetected: false,
+    },
+    status: 'Pending Approval',
+    requestedByEmail: 'nattapong.c@contoso-th.com',
+    requestedByName: 'Nattapong Chaiyawat',
+    requestedAt: '2026-12-10T20:30:00Z',
+  },
+];
+
+const previewPolicyVersions: PolicyVersionRecord[] = [
+  {
+    id: 'ver-ring-prod-1',
+    policyId: 'ring-prod',
+    policyName: 'Production Ring — General Fleet',
+    versionNumber: 1,
+    snapshot: {
+      qualityUpdateDeferralDays: 5,
+      featureUpdateDeferralDays: 30,
+      deadlineForQualityUpdatesDays: 5,
+      deadlineForFeatureUpdatesDays: 14,
+      gracePeriodDays: 2,
+      status: 'Active',
+    },
+    changedBy: 'nattapong.c@contoso-th.com',
+    changeRequestId: 'baseline-v1',
+    createdAt: '2026-12-05T14:30:00Z',
+  },
+];
+
+const previewSyncJobs: GraphSyncJob[] = [
+  {
+    id: 'sync-initial-demo',
+    syncType: 'Initial Full',
+    status: 'Skipped (Mock Mode)',
+    startedAt: '2026-12-10T22:00:00Z',
+    completedAt: '2026-12-10T22:00:01Z',
+    devicesSynced: mockStore.devices.length,
+    policiesSynced:
+      mockStore.updateRings.length +
+      mockStore.featurePolicies.length +
+      mockStore.qualityPolicies.length +
+      mockStore.driverPolicies.length,
+    pagesFetched: 1,
+  },
+];
+
+const previewAppendOnlyAuditLogs: AuditLogEntry[] = [...mockStore.auditLogs];
+let previewClaimedAdminHash: string | null = null;
+const previewSessions = new Map<string, { user: SessionUser; issuedAt: number; expiresAt: number }>();
+const previewOidcStates = new Map<string, { nonce: string; codeVerifier: string; expiresAt: number }>();
+
+function safeIso(d: Date | string | null | undefined, fallback = new Date().toISOString()): string {
+  if (!d) return fallback;
+  return new Date(d).toISOString();
+}
+
+export const repository = {
+  /* ===========================
+     OIDC PKCE AUTH STATES (Multi-Instance Safe)
+     =========================== */
+
+  async saveOidcState(state: string, nonce: string, codeVerifier: string, ttlMs = 10 * 60 * 1000): Promise<void> {
+    const expiresAt = new Date(Date.now() + ttlMs);
+    const pool = getPool();
+    if (pool) {
+      try {
+        await pool.query(`DELETE FROM oidc_auth_states WHERE expires_at <= NOW()`);
+        await pool.query(
+          `INSERT INTO oidc_auth_states (state, nonce, code_verifier, expires_at)
+           VALUES ($1, $2, $3, $4)
+           ON CONFLICT (state) DO UPDATE SET nonce = EXCLUDED.nonce, code_verifier = EXCLUDED.code_verifier, expires_at = EXCLUDED.expires_at`,
+          [state, nonce, codeVerifier, expiresAt]
+        );
+        return;
+      } catch {
+        // Fallback to memory store if table absent
+      }
+    }
+    const now = Date.now();
+    for (const [k, v] of previewOidcStates.entries()) {
+      if (v.expiresAt <= now) previewOidcStates.delete(k);
+    }
+    previewOidcStates.set(state, { nonce, codeVerifier, expiresAt: expiresAt.getTime() });
+  },
+
+  async consumeOidcState(state: string): Promise<{ nonce: string; codeVerifier: string } | null> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        const res = await pool.query<{ nonce: string; code_verifier: string }>(
+          `DELETE FROM oidc_auth_states
+           WHERE state = $1 AND expires_at > NOW()
+           RETURNING nonce, code_verifier`,
+          [state]
+        );
+        if (res.rows[0]) {
+          return { nonce: res.rows[0].nonce, codeVerifier: res.rows[0].code_verifier };
+        }
+        return null;
+      } catch {
+        // Fallback below
+      }
+    }
+    const rec = previewOidcStates.get(state);
+    if (!rec) return null;
+    previewOidcStates.delete(state);
+    if (rec.expiresAt <= Date.now()) return null;
+    return { nonce: rec.nonce, codeVerifier: rec.codeVerifier };
+  },
+
+  /* ===========================
+     SESSIONS & ADMIN CREDENTIALS
+     =========================== */
+
+  async saveSession(sessionId: string, user: SessionUser, expiresAtMs: number): Promise<void> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        await pool.query(
+          `INSERT INTO user_sessions (session_id, user_id, user_json, expires_at)
+           VALUES ($1, $2, $3::jsonb, $4)
+           ON CONFLICT (session_id) DO UPDATE SET user_json = EXCLUDED.user_json, expires_at = EXCLUDED.expires_at, revoked_at = NULL`,
+          [sessionId, user.id, JSON.stringify(user), new Date(expiresAtMs)]
+        );
+        return;
+      } catch {
+        // Fallback if schema hasn't been migrated yet
+      }
+    }
+    previewSessions.set(sessionId, { user, issuedAt: Date.now(), expiresAt: expiresAtMs });
+  },
+
+  async getSession(sessionId: string): Promise<{ user: SessionUser; expiresAt: number } | null> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        const res = await pool.query<{ user_json: SessionUser; expires_at: Date }>(
+          `SELECT user_json, expires_at FROM user_sessions
+           WHERE session_id = $1 AND revoked_at IS NULL AND expires_at > NOW()`,
+          [sessionId]
+        );
+        if (res.rows[0]) {
+          return {
+            user: res.rows[0].user_json,
+            expiresAt: new Date(res.rows[0].expires_at).getTime(),
+          };
+        }
+        return null;
+      } catch {
+        // Fallback to memory store
+      }
+    }
+    const rec = previewSessions.get(sessionId);
+    if (!rec) return null;
+    if (rec.expiresAt < Date.now()) {
+      previewSessions.delete(sessionId);
+      return null;
+    }
+    return { user: rec.user, expiresAt: rec.expiresAt };
+  },
+
+  async revokeSession(sessionId: string): Promise<void> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        await pool.query(`UPDATE user_sessions SET revoked_at = NOW() WHERE session_id = $1`, [sessionId]);
+      } catch {
+        // ignore if table absent
+      }
+    }
+    previewSessions.delete(sessionId);
+  },
+
+  async getClaimedAdminHash(): Promise<string | null> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        const res = await pool.query<{ password_hash: string }>(
+          `SELECT password_hash FROM admin_credentials WHERE key = 'sandbox_admin'`
+        );
+        if (res.rows[0]?.password_hash) return res.rows[0].password_hash;
+      } catch {
+        // ignore
+      }
+    }
+    return previewClaimedAdminHash;
+  },
+
+  async setClaimedAdminHash(passwordHash: string, claimedBy: string): Promise<boolean> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        const res = await pool.query(
+          `INSERT INTO admin_credentials (key, password_hash, claimed_by)
+           VALUES ('sandbox_admin', $1, $2)
+           ON CONFLICT (key) DO NOTHING`,
+          [passwordHash, claimedBy]
+        );
+        return (res.rowCount ?? 0) > 0;
+      } catch {
+        // fallback below
+      }
+    }
+    if (previewClaimedAdminHash) return false;
+    previewClaimedAdminHash = passwordHash;
+    return true;
+  },
+
+  /* ===========================
+     AUDIT LOGS & SYSTEM EVENTS
+     =========================== */
+
+  async appendAuditLog(entry: AuditLogEntry, correlationId?: string): Promise<void> {
+    previewAppendOnlyAuditLogs.unshift(entry);
+    const pool = getPool();
+    if (pool) {
+      try {
+        await pool.query(
+          `INSERT INTO audit_logs (
+             id, occurred_at, actor_name, actor_email, actor_role, action,
+             target_type, target_name, result, details, source_ip, correlation_id, data_source
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+           ON CONFLICT (id) DO NOTHING`,
+          [
+            entry.id,
+            new Date(entry.timestamp),
+            entry.actorName,
+            entry.actorEmail,
+            entry.actorRole,
+            entry.action,
+            entry.targetType,
+            entry.targetName,
+            entry.result,
+            entry.details,
+            entry.sourceIp,
+            correlationId ?? null,
+            entry.dataSource,
+          ]
+        );
+      } catch {
+        // Already preserved in append-only fallback array
+      }
+    }
+  },
+
+  async listAuditLogs(search?: string, resultFilter?: string): Promise<AuditLogEntry[]> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        const conditions: string[] = [];
+        const params: unknown[] = [];
+        if (search) {
+          params.push(`%${search.toLowerCase()}%`);
+          const idx = params.length;
+          conditions.push(
+            `(LOWER(actor_name) LIKE $${idx} OR LOWER(action) LIKE $${idx} OR LOWER(target_name) LIKE $${idx} OR LOWER(details) LIKE $${idx})`
+          );
+        }
+        if (resultFilter && resultFilter !== 'all') {
+          params.push(resultFilter);
+          conditions.push(`result = $${params.length}`);
+        }
+        const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+        const res = await pool.query<{
+          id: string;
+          occurred_at: Date;
+          actor_name: string;
+          actor_email: string;
+          actor_role: AuditLogEntry['actorRole'];
+          action: string;
+          target_type: AuditLogEntry['targetType'];
+          target_name: string;
+          result: AuditLogEntry['result'];
+          details: string;
+          source_ip: string;
+          data_source: AuditLogEntry['dataSource'];
+        }>(
+          `SELECT id, occurred_at, actor_name, actor_email, actor_role, action, target_type, target_name, result, details, source_ip, data_source
+           FROM audit_logs ${whereClause} ORDER BY occurred_at DESC LIMIT 500`,
+          params
+        );
+        return res.rows.map((r) => ({
+          id: r.id,
+          timestamp: safeIso(r.occurred_at),
+          actorName: r.actor_name,
+          actorEmail: r.actor_email,
+          actorRole: r.actor_role,
+          action: r.action,
+          targetType: r.target_type,
+          targetName: r.target_name,
+          result: r.result,
+          details: r.details,
+          sourceIp: r.source_ip || '0.0.0.0',
+          dataSource: r.data_source,
+        }));
+      } catch {
+        // Fallback to in-memory append-only logs
+      }
+    }
+
+    let logs = previewAppendOnlyAuditLogs;
+    if (search) {
+      const q = search.toLowerCase();
+      logs = logs.filter(
+        (l) =>
+          l.actorName.toLowerCase().includes(q) ||
+          l.action.toLowerCase().includes(q) ||
+          l.targetName.toLowerCase().includes(q) ||
+          l.details.toLowerCase().includes(q)
+      );
+    }
+    if (resultFilter && resultFilter !== 'all') {
+      logs = logs.filter((l) => l.result === resultFilter);
+    }
+    return logs;
+  },
+
+  async recordSystemEvent(
+    severity: 'info' | 'warning' | 'error',
+    category: string,
+    message: string,
+    metadata?: Record<string, unknown>
+  ): Promise<void> {
+    const pool = getPool();
+    if (!pool) return;
+    try {
+      await pool.query(
+        `INSERT INTO system_events (severity, category, message, metadata) VALUES ($1,$2,$3,$4::jsonb)`,
+        [severity, category, message, metadata ? JSON.stringify(metadata) : null]
+      );
+    } catch {
+      // non-fatal observability log
+    }
+  },
+
+  /* ===========================
+     SYSTEM SETTINGS & NOTIFICATIONS
+     =========================== */
+
+  async getSystemSettings(): Promise<SystemSettings> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        const res = await pool.query<{ settings_json: SystemSettings }>(
+          `SELECT settings_json FROM system_settings WHERE key = 'global'`
+        );
+        if (res.rows[0]?.settings_json) {
+          return { ...mockStore.settings, ...res.rows[0].settings_json };
+        }
+      } catch {
+        // fallback
+      }
+    }
+    return mockStore.settings;
+  },
+
+  async updateSystemSettings(patch: Partial<SystemSettings>): Promise<SystemSettings> {
+    const current = await this.getSystemSettings();
+    const updated: SystemSettings = { ...current, ...patch };
+    mockStore.settings = updated;
+
+    const pool = getPool();
+    if (pool) {
+      try {
+        await pool.query(
+          `INSERT INTO system_settings (key, settings_json, updated_at)
+           VALUES ('global', $1::jsonb, NOW())
+           ON CONFLICT (key) DO UPDATE SET settings_json = EXCLUDED.settings_json, updated_at = NOW()`,
+          [JSON.stringify(updated)]
+        );
+      } catch {
+        // fallback
+      }
+    }
+    return updated;
+  },
+
+  async listNotifications(): Promise<NotificationAlert[]> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        const res = await pool.query<{
+          id: string;
+          severity: NotificationAlert['severity'];
+          category: NotificationAlert['category'];
+          title: string;
+          message: string;
+          affected_count: number;
+          created_at: Date;
+          acknowledged: boolean;
+          recommended_action: string;
+          related_module: NotificationAlert['relatedModule'];
+        }>(
+          `SELECT id, severity, category, title, message, affected_count, created_at, acknowledged, recommended_action, related_module
+           FROM operational_alerts ORDER BY created_at DESC LIMIT 200`
+        );
+        return res.rows.map((r) => ({
+          id: r.id,
+          severity: r.severity,
+          category: r.category,
+          title: r.title,
+          message: r.message,
+          affectedCount: r.affected_count,
+          createdAt: safeIso(r.created_at),
+          acknowledged: r.acknowledged,
+          recommendedAction: r.recommended_action,
+          relatedModule: r.related_module,
+        }));
+      } catch {
+        // fallback
+      }
+    }
+    return mockStore.notifications;
+  },
+
+  async acknowledgeNotification(id: string, acknowledged: boolean): Promise<NotificationAlert | null> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        const res = await pool.query<{
+          id: string;
+          severity: NotificationAlert['severity'];
+          category: NotificationAlert['category'];
+          title: string;
+          message: string;
+          affected_count: number;
+          created_at: Date;
+          acknowledged: boolean;
+          recommended_action: string;
+          related_module: NotificationAlert['relatedModule'];
+        }>(
+          `UPDATE operational_alerts SET acknowledged = $2 WHERE id = $1
+           RETURNING id, severity, category, title, message, affected_count, created_at, acknowledged, recommended_action, related_module`,
+          [id, acknowledged]
+        );
+        if (res.rows[0]) {
+          const r = res.rows[0];
+          return {
+            id: r.id,
+            severity: r.severity,
+            category: r.category,
+            title: r.title,
+            message: r.message,
+            affectedCount: r.affected_count,
+            createdAt: safeIso(r.created_at),
+            acknowledged: r.acknowledged,
+            recommendedAction: r.recommended_action,
+            relatedModule: r.related_module,
+          };
+        }
+        return null;
+      } catch {
+        // fallback
+      }
+    }
+    const alert = mockStore.notifications.find((n) => n.id === id);
+    if (!alert) return null;
+    alert.acknowledged = acknowledged;
+    return alert;
+  },
+
+  /* ===========================
+     DEPLOYMENT GROUPS & DEVICES
+     =========================== */
+
+  async listDevices(): Promise<ManagedWindowsDevice[]> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        const devRes = await pool.query<{
+          id: string;
+          intune_device_id: string;
+          azure_ad_device_id: string;
+          device_name: string;
+          assigned_user: string;
+          user_principal_name: string;
+          department: string;
+          windows_edition: ManagedWindowsDevice['windowsEdition'];
+          windows_version: ManagedWindowsDevice['windowsVersion'];
+          os_build: string;
+          target_version: string;
+          last_check_in: Date;
+          days_since_check_in: number;
+          update_status: ManagedWindowsDevice['updateStatus'];
+          compliance_status: ManagedWindowsDevice['complianceStatus'];
+          security_state: ManagedWindowsDevice['securityState'];
+          deployment_group_id: string | null;
+          deployment_group: DeploymentGroupType;
+          ring_name: string;
+          pending_updates_count: number;
+          last_error_code: string | null;
+          last_error_message: string | null;
+          bitlocker_encrypted: boolean;
+          windows11_eligible: boolean;
+        }>(
+          `SELECT id, intune_device_id, azure_ad_device_id, device_name, assigned_user, user_principal_name,
+                  department, windows_edition, windows_version, os_build, target_version, last_check_in,
+                  days_since_check_in, update_status, compliance_status, security_state, deployment_group_id,
+                  deployment_group, ring_name, pending_updates_count, last_error_code, last_error_message,
+                  bitlocker_encrypted, windows11_eligible
+           FROM managed_devices WHERE deleted_at IS NULL ORDER BY device_name ASC`
+        );
+
+        const histRes = await pool.query<{
+          id: string;
+          device_id: string;
+          kb_number: string;
+          title: string;
+          category: DeviceUpdateHistoryItem['category'];
+          installed_at: Date;
+          result: DeviceUpdateHistoryItem['result'];
+          error_code: string | null;
+        }>(`SELECT id, device_id, kb_number, title, category, installed_at, result, error_code FROM device_update_history ORDER BY installed_at DESC`);
+
+        const histByDevice = new Map<string, DeviceUpdateHistoryItem[]>();
+        for (const h of histRes.rows) {
+          const arr = histByDevice.get(h.device_id) ?? [];
+          arr.push({
+            id: h.id,
+            kbNumber: h.kb_number,
+            title: h.title,
+            category: h.category,
+            installedAt: safeIso(h.installed_at),
+            result: h.result,
+            errorCode: h.error_code ?? undefined,
+          });
+          histByDevice.set(h.device_id, arr);
+        }
+
+        return devRes.rows.map((r) => ({
+          id: r.id,
+          deviceId: r.intune_device_id,
+          azureAdDeviceId: r.azure_ad_device_id,
+          deviceName: r.device_name,
+          assignedUser: r.assigned_user,
+          userPrincipalName: r.user_principal_name,
+          department: r.department,
+          windowsEdition: r.windows_edition,
+          windowsVersion: r.windows_version,
+          osBuild: r.os_build,
+          targetVersion: r.target_version,
+          lastCheckIn: safeIso(r.last_check_in),
+          daysSinceCheckIn: Math.max(
+            r.days_since_check_in,
+            Math.floor((Date.now() - new Date(r.last_check_in).getTime()) / (24 * 60 * 60 * 1000))
+          ),
+          updateStatus: r.update_status,
+          complianceStatus: r.compliance_status,
+          securityState: r.security_state,
+          deploymentGroupId: r.deployment_group_id ?? 'grp-prod',
+          deploymentGroup: r.deployment_group,
+          ringName: r.ring_name,
+          pendingUpdatesCount: r.pending_updates_count,
+          lastErrorCode: r.last_error_code ?? undefined,
+          lastErrorMessage: r.last_error_message ?? undefined,
+          bitLockerEncrypted: r.bitlocker_encrypted,
+          windows11Eligible: r.windows11_eligible,
+          updateHistory: histByDevice.get(r.id) ?? [],
+        }));
+      } catch {
+        // fallback
+      }
+    }
+    return mockStore.devices;
+  },
+
+  async getDeviceById(id: string): Promise<ManagedWindowsDevice | undefined> {
+    const devices = await this.listDevices();
+    return devices.find((d) => d.id === id);
+  },
+
+  async listDeploymentGroups(): Promise<DeploymentGroup[]> {
+    const devices = await this.listDevices();
+    const pool = getPool();
+    let groups = mockStore.deploymentGroups;
+    if (pool) {
+      try {
+        const res = await pool.query<{
+          id: string;
+          entra_group_id: string;
+          name: string;
+          tier: DeploymentGroupType;
+          description: string;
+          ring_id: string;
+          ring_name: string;
+          maintenance_window: string;
+          owner_email: string;
+        }>(
+          `SELECT id, entra_group_id, name, tier, description, ring_id, ring_name, maintenance_window, owner_email
+           FROM deployment_groups ORDER BY tier ASC`
+        );
+        groups = res.rows.map((r) => ({
+          id: r.id,
+          entraGroupId: r.entra_group_id,
+          name: r.name,
+          tier: r.tier,
+          description: r.description,
+          ringId: r.ring_id,
+          ringName: r.ring_name,
+          deviceCount: 0,
+          upToDateCount: 0,
+          pendingCount: 0,
+          failedCount: 0,
+          compliancePercent: 100,
+          maintenanceWindow: r.maintenance_window,
+          ownerEmail: r.owner_email,
+        }));
+      } catch {
+        // fallback
+      }
+    }
+    return computeDeviceDistributionMetrics(groups, devices);
+  },
+
+  async reassignDeviceGroup(deviceId: string, targetGroupId: string): Promise<{ device: ManagedWindowsDevice; groups: DeploymentGroup[] } | null> {
+    const devices = await this.listDevices();
+    const groups = await this.listDeploymentGroups();
+    const device = devices.find((d) => d.id === deviceId);
+    const targetGroup = groups.find((g) => g.id === targetGroupId);
+    if (!device || !targetGroup) return null;
+
+    device.deploymentGroupId = targetGroup.id;
+    device.deploymentGroup = targetGroup.tier;
+    device.ringName = targetGroup.ringName;
+
+    const pool = getPool();
+    if (pool) {
+      try {
+        await pool.query(
+          `UPDATE managed_devices
+           SET deployment_group_id = $2, deployment_group = $3, ring_name = $4
+           WHERE id = $1`,
+          [device.id, targetGroup.id, targetGroup.tier, targetGroup.ringName]
+        );
+      } catch {
+        // ignore fallback
+      }
+    } else {
+      const memDev = mockStore.devices.find((d) => d.id === deviceId);
+      if (memDev) {
+        memDev.deploymentGroupId = targetGroup.id;
+        memDev.deploymentGroup = targetGroup.tier;
+        memDev.ringName = targetGroup.ringName;
+      }
+    }
+
+    const updatedGroups = await this.listDeploymentGroups();
+    return { device, groups: updatedGroups };
+  },
+
+  /* ===========================
+     POLICIES (RINGS, FEATURE, QUALITY, DRIVER)
+     =========================== */
+
+  async listUpdateRings(): Promise<UpdateRingPolicy[]> {
+    const groups = await this.listDeploymentGroups();
+    const pool = getPool();
+    let rings = mockStore.updateRings;
+    if (pool) {
+      try {
+        const res = await pool.query<{
+          id: string;
+          name: string;
+          description: string;
+          api_plane: UpdateRingPolicy['apiPlane'];
+          deployment_group: DeploymentGroupType;
+          assigned_group_id: string;
+          quality_update_deferral_days: number;
+          feature_update_deferral_days: number;
+          deadline_quality_days: number;
+          deadline_feature_days: number;
+          grace_period_days: number;
+          auto_restart_behavior: UpdateRingPolicy['autoRestartBehavior'];
+          active_hours_start: string;
+          active_hours_end: string;
+          allow_windows11_upgrade: boolean;
+          status: UpdateRingPolicy['status'];
+          modified_by: string;
+          updated_at: Date;
+        }>(
+          `SELECT id, name, description, api_plane, deployment_group, assigned_group_id,
+                  quality_update_deferral_days, feature_update_deferral_days, deadline_quality_days,
+                  deadline_feature_days, grace_period_days, auto_restart_behavior, active_hours_start,
+                  active_hours_end, allow_windows11_upgrade, status, modified_by, updated_at
+           FROM update_rings WHERE deleted_at IS NULL ORDER BY updated_at DESC`
+        );
+        rings = res.rows.map((r) => ({
+          id: r.id,
+          name: r.name,
+          description: r.description,
+          apiPlane: r.api_plane,
+          deploymentGroup: r.deployment_group,
+          assignedGroupId: r.assigned_group_id,
+          qualityUpdateDeferralDays: r.quality_update_deferral_days,
+          featureUpdateDeferralDays: r.feature_update_deferral_days,
+          deadlineForQualityUpdatesDays: r.deadline_quality_days,
+          deadlineForFeatureUpdatesDays: r.deadline_feature_days,
+          gracePeriodDays: r.grace_period_days,
+          autoRestartBehavior: r.auto_restart_behavior,
+          activeHoursStart: r.active_hours_start,
+          activeHoursEnd: r.active_hours_end,
+          allowWindows11Upgrade: r.allow_windows11_upgrade,
+          status: r.status,
+          assignedDevices: 0,
+          complianceRate: 100,
+          lastModified: safeIso(r.updated_at),
+          modifiedBy: r.modified_by,
+        }));
+      } catch {
+        // fallback
+      }
+    }
+
+    return rings.map((ring) => {
+      const grp = groups.find((g) => g.entraGroupId === ring.assignedGroupId || g.tier === ring.deploymentGroup);
+      return grp ? { ...ring, assignedDevices: grp.deviceCount, complianceRate: grp.compliancePercent } : ring;
+    });
+  },
+
+  async saveUpdateRing(ring: UpdateRingPolicy): Promise<UpdateRingPolicy> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        await pool.query(
+          `INSERT INTO update_rings (
+             id, intune_policy_id, name, description, api_plane, deployment_group, assigned_group_id,
+             quality_update_deferral_days, feature_update_deferral_days, deadline_quality_days,
+             deadline_feature_days, grace_period_days, auto_restart_behavior,
+             active_hours_start, active_hours_end, allow_windows11_upgrade, status, modified_by, updated_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+           ON CONFLICT (id) DO UPDATE SET
+             name = EXCLUDED.name,
+             description = EXCLUDED.description,
+             deployment_group = EXCLUDED.deployment_group,
+             assigned_group_id = EXCLUDED.assigned_group_id,
+             quality_update_deferral_days = EXCLUDED.quality_update_deferral_days,
+             feature_update_deferral_days = EXCLUDED.feature_update_deferral_days,
+             deadline_quality_days = EXCLUDED.deadline_quality_days,
+             deadline_feature_days = EXCLUDED.deadline_feature_days,
+             grace_period_days = EXCLUDED.grace_period_days,
+             auto_restart_behavior = EXCLUDED.auto_restart_behavior,
+             active_hours_start = EXCLUDED.active_hours_start,
+             active_hours_end = EXCLUDED.active_hours_end,
+             allow_windows11_upgrade = EXCLUDED.allow_windows11_upgrade,
+             status = EXCLUDED.status,
+             modified_by = EXCLUDED.modified_by,
+             updated_at = EXCLUDED.updated_at`,
+          [
+            ring.id,
+            ring.id,
+            ring.name,
+            ring.description,
+            ring.apiPlane,
+            ring.deploymentGroup,
+            ring.assignedGroupId,
+            ring.qualityUpdateDeferralDays,
+            ring.featureUpdateDeferralDays,
+            ring.deadlineForQualityUpdatesDays,
+            ring.deadlineForFeatureUpdatesDays,
+            ring.gracePeriodDays,
+            ring.autoRestartBehavior,
+            ring.activeHoursStart,
+            ring.activeHoursEnd,
+            ring.allowWindows11Upgrade,
+            ring.status,
+            ring.modifiedBy,
+            new Date(ring.lastModified),
+          ]
+        );
+        return ring;
+      } catch {
+        // fallback below
+      }
+    }
+    const idx = mockStore.updateRings.findIndex((r) => r.id === ring.id);
+    if (idx >= 0) {
+      mockStore.updateRings[idx] = ring;
+    } else {
+      mockStore.updateRings.unshift(ring);
+    }
+    return ring;
+  },
+
+  async listFeaturePolicies(): Promise<FeatureUpdatePolicy[]> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        const res = await pool.query<{
+          id: string;
+          name: string;
+          description: string;
+          api_plane: FeatureUpdatePolicy['apiPlane'];
+          target_version: string;
+          rollout_mode: FeatureUpdatePolicy['rolloutMode'];
+          offer_start_date: string;
+          offer_interval_days: number | null;
+          devices_per_offer: number | null;
+          assigned_group_id: string;
+          deployment_group: DeploymentGroupType;
+          status: FeatureUpdatePolicy['status'];
+          succeeded_count: number;
+          in_progress_count: number;
+          failed_count: number;
+          updated_at: Date;
+        }>(
+          `SELECT id, name, description, api_plane, target_version, rollout_mode, offer_start_date,
+                  offer_interval_days, devices_per_offer, assigned_group_id, deployment_group, status,
+                  succeeded_count, in_progress_count, failed_count, updated_at
+           FROM feature_update_policies WHERE deleted_at IS NULL ORDER BY updated_at DESC`
+        );
+        return res.rows.map((r) => ({
+          id: r.id,
+          name: r.name,
+          description: r.description,
+          apiPlane: r.api_plane,
+          targetVersion: r.target_version,
+          rolloutMode: r.rollout_mode,
+          offerStartDate: r.offer_start_date,
+          offerIntervalDays: r.offer_interval_days ?? undefined,
+          devicesPerOffer: r.devices_per_offer ?? undefined,
+          assignedGroupId: r.assigned_group_id,
+          deploymentGroup: r.deployment_group,
+          status: r.status,
+          succeededCount: r.succeeded_count,
+          inProgressCount: r.in_progress_count,
+          failedCount: r.failed_count,
+          lastModified: safeIso(r.updated_at),
+        }));
+      } catch {
+        // fallback
+      }
+    }
+    return mockStore.featurePolicies;
+  },
+
+  async saveFeaturePolicy(fp: FeatureUpdatePolicy): Promise<FeatureUpdatePolicy> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        await pool.query(
+          `INSERT INTO feature_update_policies (
+             id, graph_deployment_id, name, description, api_plane, target_version, rollout_mode,
+             offer_start_date, offer_interval_days, devices_per_offer, assigned_group_id,
+             deployment_group, status, succeeded_count, in_progress_count, failed_count, updated_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+           ON CONFLICT (id) DO UPDATE SET
+             name = EXCLUDED.name, description = EXCLUDED.description, target_version = EXCLUDED.target_version,
+             rollout_mode = EXCLUDED.rollout_mode, offer_start_date = EXCLUDED.offer_start_date,
+             status = EXCLUDED.status, succeeded_count = EXCLUDED.succeeded_count,
+             in_progress_count = EXCLUDED.in_progress_count, failed_count = EXCLUDED.failed_count,
+             updated_at = EXCLUDED.updated_at`,
+          [
+            fp.id,
+            fp.id,
+            fp.name,
+            fp.description,
+            fp.apiPlane,
+            fp.targetVersion,
+            fp.rolloutMode,
+            fp.offerStartDate,
+            fp.offerIntervalDays ?? null,
+            fp.devicesPerOffer ?? null,
+            fp.assignedGroupId,
+            fp.deploymentGroup,
+            fp.status,
+            fp.succeededCount,
+            fp.inProgressCount,
+            fp.failedCount,
+            new Date(fp.lastModified),
+          ]
+        );
+        return fp;
+      } catch {
+        // fallback
+      }
+    }
+    const idx = mockStore.featurePolicies.findIndex((p) => p.id === fp.id);
+    if (idx >= 0) mockStore.featurePolicies[idx] = fp;
+    else mockStore.featurePolicies.unshift(fp);
+    return fp;
+  },
+
+  async listQualityPolicies(): Promise<QualityUpdatePolicy[]> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        const res = await pool.query<{
+          id: string;
+          name: string;
+          description: string;
+          api_plane: QualityUpdatePolicy['apiPlane'];
+          release_id: string;
+          kb_article: string;
+          expedite_enabled: boolean;
+          days_until_forced_reboot: number;
+          assigned_group_id: string;
+          deployment_group: DeploymentGroupType;
+          status: QualityUpdatePolicy['status'];
+          installed_count: number;
+          pending_count: number;
+          failed_count: number;
+          updated_at: Date;
+        }>(
+          `SELECT id, name, description, api_plane, release_id, kb_article, expedite_enabled,
+                  days_until_forced_reboot, assigned_group_id, deployment_group, status,
+                  installed_count, pending_count, failed_count, updated_at
+           FROM quality_update_policies WHERE deleted_at IS NULL ORDER BY updated_at DESC`
+        );
+        return res.rows.map((r) => ({
+          id: r.id,
+          name: r.name,
+          description: r.description,
+          apiPlane: r.api_plane,
+          releaseId: r.release_id,
+          kbArticle: r.kb_article,
+          expediteEnabled: r.expedite_enabled,
+          daysUntilForcedReboot: r.days_until_forced_reboot,
+          assignedGroupId: r.assigned_group_id,
+          deploymentGroup: r.deployment_group,
+          status: r.status,
+          installedCount: r.installed_count,
+          pendingCount: r.pending_count,
+          failedCount: r.failed_count,
+          lastModified: safeIso(r.updated_at),
+        }));
+      } catch {
+        // fallback
+      }
+    }
+    return mockStore.qualityPolicies;
+  },
+
+  async saveQualityPolicy(qp: QualityUpdatePolicy): Promise<QualityUpdatePolicy> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        await pool.query(
+          `INSERT INTO quality_update_policies (
+             id, graph_policy_id, name, description, api_plane, release_id, kb_article, expedite_enabled,
+             days_until_forced_reboot, assigned_group_id, deployment_group, status,
+             installed_count, pending_count, failed_count, updated_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+           ON CONFLICT (id) DO UPDATE SET
+             name = EXCLUDED.name, description = EXCLUDED.description, status = EXCLUDED.status,
+             installed_count = EXCLUDED.installed_count, pending_count = EXCLUDED.pending_count,
+             failed_count = EXCLUDED.failed_count, updated_at = EXCLUDED.updated_at`,
+          [
+            qp.id,
+            qp.id,
+            qp.name,
+            qp.description,
+            qp.apiPlane,
+            qp.releaseId,
+            qp.kbArticle,
+            qp.expediteEnabled,
+            qp.daysUntilForcedReboot,
+            qp.assignedGroupId,
+            qp.deploymentGroup,
+            qp.status,
+            qp.installedCount,
+            qp.pendingCount,
+            qp.failedCount,
+            new Date(qp.lastModified),
+          ]
+        );
+        return qp;
+      } catch {
+        // fallback
+      }
+    }
+    const idx = mockStore.qualityPolicies.findIndex((p) => p.id === qp.id);
+    if (idx >= 0) mockStore.qualityPolicies[idx] = qp;
+    else mockStore.qualityPolicies.unshift(qp);
+    return qp;
+  },
+
+  async listDriverPolicies(): Promise<DriverUpdatePolicy[]> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        const res = await pool.query<{
+          id: string;
+          name: string;
+          description: string;
+          api_plane: DriverUpdatePolicy['apiPlane'];
+          approval_method: DriverUpdatePolicy['approvalMethod'];
+          deferral_days: number;
+          assigned_group_id: string;
+          deployment_group: DeploymentGroupType;
+          approved_drivers_count: number;
+          pending_review_count: number;
+          status: DriverUpdatePolicy['status'];
+          updated_at: Date;
+        }>(
+          `SELECT id, name, description, api_plane, approval_method, deferral_days, assigned_group_id,
+                  deployment_group, approved_drivers_count, pending_review_count, status, updated_at
+           FROM driver_update_policies WHERE deleted_at IS NULL ORDER BY updated_at DESC`
+        );
+        return res.rows.map((r) => ({
+          id: r.id,
+          name: r.name,
+          description: r.description,
+          apiPlane: r.api_plane,
+          approvalMethod: r.approval_method,
+          deferralDays: r.deferral_days,
+          assignedGroupId: r.assigned_group_id,
+          deploymentGroup: r.deployment_group,
+          approvedDriversCount: r.approved_drivers_count,
+          pendingReviewCount: r.pending_review_count,
+          status: r.status,
+          lastModified: safeIso(r.updated_at),
+        }));
+      } catch {
+        // fallback
+      }
+    }
+    return mockStore.driverPolicies;
+  },
+
+  async saveDriverPolicy(dp: DriverUpdatePolicy): Promise<DriverUpdatePolicy> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        await pool.query(
+          `INSERT INTO driver_update_policies (
+             id, graph_policy_id, name, description, api_plane, approval_method, deferral_days,
+             assigned_group_id, deployment_group, approved_drivers_count, pending_review_count, status, updated_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+           ON CONFLICT (id) DO UPDATE SET
+             approval_method = EXCLUDED.approval_method, status = EXCLUDED.status,
+             approved_drivers_count = EXCLUDED.approved_drivers_count,
+             pending_review_count = EXCLUDED.pending_review_count, updated_at = EXCLUDED.updated_at`,
+          [
+            dp.id,
+            dp.id,
+            dp.name,
+            dp.description,
+            dp.apiPlane,
+            dp.approvalMethod,
+            dp.deferralDays,
+            dp.assignedGroupId,
+            dp.deploymentGroup,
+            dp.approvedDriversCount,
+            dp.pendingReviewCount,
+            dp.status,
+            new Date(dp.lastModified),
+          ]
+        );
+        return dp;
+      } catch {
+        // fallback
+      }
+    }
+    const idx = mockStore.driverPolicies.findIndex((p) => p.id === dp.id);
+    if (idx >= 0) mockStore.driverPolicies[idx] = dp;
+    else mockStore.driverPolicies.unshift(dp);
+    return dp;
+  },
+
+  async detectPolicyConflicts(): Promise<PolicyConflictWarning[]> {
+    const [rings, featurePolicies, groups, settings] = await Promise.all([
+      this.listUpdateRings(),
+      this.listFeaturePolicies(),
+      this.listDeploymentGroups(),
+      this.getSystemSettings(),
+    ]);
+    return detectConflictsOnPolicies(rings, featurePolicies, groups, settings.autoDetectApiOverlap);
+  },
+
+  /* ===========================
+     GRAPH SYNC PERSISTENCE
+     =========================== */
+
+  async applySyncedGraphSnapshot(payload: {
+    devices: ManagedWindowsDevice[];
+    updateRings: UpdateRingPolicy[];
+    featurePolicies?: FeatureUpdatePolicy[];
+    qualityPolicies?: QualityUpdatePolicy[];
+    driverPolicies?: DriverUpdatePolicy[];
+    deploymentGroups?: DeploymentGroup[];
+  }): Promise<void> {
+    const pool = getPool();
+    if (pool) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+
+        if (payload.deploymentGroups && payload.deploymentGroups.length > 0) {
+          for (const grp of payload.deploymentGroups) {
+            await client.query(
+              `INSERT INTO deployment_groups (id, entra_group_id, name, tier, description, ring_id, ring_name, maintenance_window, owner_email, updated_at)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW())
+               ON CONFLICT (entra_group_id) DO UPDATE SET
+                 name = EXCLUDED.name, description = EXCLUDED.description, ring_id = EXCLUDED.ring_id,
+                 ring_name = EXCLUDED.ring_name, updated_at = NOW()`,
+              [grp.id, grp.entraGroupId, grp.name, grp.tier, grp.description, grp.ringId, grp.ringName, grp.maintenanceWindow, grp.ownerEmail]
+            );
+          }
+        }
+
+        const syncedDeviceIds: string[] = [];
+        for (const dev of payload.devices) {
+          syncedDeviceIds.push(dev.deviceId);
+          await client.query(
+            `INSERT INTO managed_devices (
+               id, intune_device_id, azure_ad_device_id, device_name, assigned_user, user_principal_name,
+               department, windows_edition, windows_version, os_build, target_version, last_check_in,
+               days_since_check_in, update_status, compliance_status, security_state, deployment_group_id,
+               deployment_group, ring_name, pending_updates_count, last_error_code, last_error_message,
+               bitlocker_encrypted, windows11_eligible, deleted_at, synced_from_graph_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,NULL,NOW())
+             ON CONFLICT (intune_device_id) DO UPDATE SET
+               azure_ad_device_id = EXCLUDED.azure_ad_device_id,
+               device_name = EXCLUDED.device_name,
+               assigned_user = EXCLUDED.assigned_user,
+               user_principal_name = EXCLUDED.user_principal_name,
+               windows_edition = EXCLUDED.windows_edition,
+               windows_version = EXCLUDED.windows_version,
+               os_build = EXCLUDED.os_build,
+               target_version = EXCLUDED.target_version,
+               last_check_in = EXCLUDED.last_check_in,
+               days_since_check_in = EXCLUDED.days_since_check_in,
+               update_status = EXCLUDED.update_status,
+               compliance_status = EXCLUDED.compliance_status,
+               security_state = EXCLUDED.security_state,
+               pending_updates_count = EXCLUDED.pending_updates_count,
+               bitlocker_encrypted = EXCLUDED.bitlocker_encrypted,
+               windows11_eligible = EXCLUDED.windows11_eligible,
+               deleted_at = NULL,
+               synced_from_graph_at = NOW()`,
+            [
+              dev.id,
+              dev.deviceId,
+              dev.azureAdDeviceId,
+              dev.deviceName,
+              dev.assignedUser,
+              dev.userPrincipalName,
+              dev.department,
+              dev.windowsEdition,
+              dev.windowsVersion,
+              dev.osBuild,
+              dev.targetVersion,
+              new Date(dev.lastCheckIn),
+              dev.daysSinceCheckIn,
+              dev.updateStatus,
+              dev.complianceStatus,
+              dev.securityState,
+              dev.deploymentGroupId,
+              dev.deploymentGroup,
+              dev.ringName,
+              dev.pendingUpdatesCount,
+              dev.lastErrorCode ?? null,
+              dev.lastErrorMessage ?? null,
+              dev.bitLockerEncrypted,
+              dev.windows11Eligible,
+            ]
+          );
+        }
+
+        if (syncedDeviceIds.length > 0) {
+          await client.query(
+            `UPDATE managed_devices SET deleted_at = NOW() WHERE intune_device_id <> ALL($1::text[]) AND deleted_at IS NULL`,
+            [syncedDeviceIds]
+          );
+        }
+
+        for (const ring of payload.updateRings) {
+          await client.query(
+            `INSERT INTO update_rings (
+               id, intune_policy_id, name, description, api_plane, deployment_group, assigned_group_id,
+               quality_update_deferral_days, feature_update_deferral_days, deadline_quality_days,
+               deadline_feature_days, grace_period_days, auto_restart_behavior,
+               active_hours_start, active_hours_end, allow_windows11_upgrade, status, modified_by, deleted_at, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,NULL,NOW())
+             ON CONFLICT (id) DO UPDATE SET
+               name = EXCLUDED.name,
+               description = EXCLUDED.description,
+               quality_update_deferral_days = EXCLUDED.quality_update_deferral_days,
+               feature_update_deferral_days = EXCLUDED.feature_update_deferral_days,
+               deadline_quality_days = EXCLUDED.deadline_quality_days,
+               deadline_feature_days = EXCLUDED.deadline_feature_days,
+               grace_period_days = EXCLUDED.grace_period_days,
+               auto_restart_behavior = EXCLUDED.auto_restart_behavior,
+               allow_windows11_upgrade = EXCLUDED.allow_windows11_upgrade,
+               status = EXCLUDED.status,
+               deleted_at = NULL,
+               updated_at = NOW()`,
+            [
+              ring.id,
+              ring.id,
+              ring.name,
+              ring.description,
+              ring.apiPlane,
+              ring.deploymentGroup,
+              ring.assignedGroupId,
+              ring.qualityUpdateDeferralDays,
+              ring.featureUpdateDeferralDays,
+              ring.deadlineForQualityUpdatesDays,
+              ring.deadlineForFeatureUpdatesDays,
+              ring.gracePeriodDays,
+              ring.autoRestartBehavior,
+              ring.activeHoursStart,
+              ring.activeHoursEnd,
+              ring.allowWindows11Upgrade,
+              ring.status,
+              ring.modifiedBy,
+            ]
+          );
+        }
+
+        await client.query('COMMIT');
+        return;
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        console.error('[Sync DB Persist Error]', err instanceof Error ? err.message : err);
+      } finally {
+        client.release();
+      }
+    }
+
+    // In-memory store replacement when running without Postgres in live Graph mode
+    if (payload.deploymentGroups && payload.deploymentGroups.length > 0) {
+      mockStore.deploymentGroups = payload.deploymentGroups;
+    }
+    mockStore.devices = payload.devices;
+    if (payload.updateRings.length > 0) {
+      mockStore.updateRings = payload.updateRings;
+    }
+    if (payload.featurePolicies) {
+      mockStore.featurePolicies = payload.featurePolicies;
+    }
+    if (payload.qualityPolicies) {
+      mockStore.qualityPolicies = payload.qualityPolicies;
+    }
+    if (payload.driverPolicies) {
+      mockStore.driverPolicies = payload.driverPolicies;
+    }
+  },
+
+  /* ===========================
+     CHANGE REQUESTS, APPROVALS, VERSIONS & DEPLOYMENT HISTORY
+     =========================== */
+
+  async listChangeRequests(): Promise<PolicyChangeRequest[]> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        const res = await pool.query<{
+          id: string;
+          title: string;
+          change_type: PolicyChangeRequest['changeType'];
+          target_policy_id: string | null;
+          target_policy_name: string;
+          payload_json: Record<string, unknown>;
+          previous_snapshot: Record<string, unknown> | null;
+          impact_json: PolicyChangeRequest['impact'];
+          status: PolicyChangeRequest['status'];
+          requested_by_email: string;
+          requested_by_name: string;
+          requested_at: Date;
+          approved_by_email: string | null;
+          approved_by_name: string | null;
+          approved_at: Date | null;
+          approval_notes: string | null;
+          deployed_by_email: string | null;
+          deployed_at: Date | null;
+          idempotency_key: string | null;
+          rollback_notes: string | null;
+          rolled_back_at: Date | null;
+        }>(
+          `SELECT id, title, change_type, target_policy_id, target_policy_name, payload_json,
+                  previous_snapshot, impact_json, status, requested_by_email, requested_by_name,
+                  requested_at, approved_by_email, approved_by_name, approved_at, approval_notes,
+                  deployed_by_email, deployed_at, idempotency_key, rollback_notes, rolled_back_at
+           FROM change_requests ORDER BY requested_at DESC LIMIT 200`
+        );
+        return res.rows.map((r) => ({
+          id: r.id,
+          title: r.title,
+          changeType: r.change_type,
+          targetPolicyId: r.target_policy_id ?? undefined,
+          targetPolicyName: r.target_policy_name,
+          payload: r.payload_json,
+          previousSnapshot: r.previous_snapshot ?? undefined,
+          impact: r.impact_json,
+          status: r.status,
+          requestedByEmail: r.requested_by_email,
+          requestedByName: r.requested_by_name,
+          requestedAt: safeIso(r.requested_at),
+          approvedByEmail: r.approved_by_email ?? undefined,
+          approvedByName: r.approved_by_name ?? undefined,
+          approvedAt: r.approved_at ? safeIso(r.approved_at) : undefined,
+          approvalNotes: r.approval_notes ?? undefined,
+          deployedByEmail: r.deployed_by_email ?? undefined,
+          deployedAt: r.deployed_at ? safeIso(r.deployed_at) : undefined,
+          idempotencyKey: r.idempotency_key ?? undefined,
+          rollbackNotes: r.rollback_notes ?? undefined,
+          rolledBackAt: r.rolled_back_at ? safeIso(r.rolled_back_at) : undefined,
+        }));
+      } catch {
+        // fallback
+      }
+    }
+    return previewChangeRequests;
+  },
+
+  async getChangeRequest(id: string): Promise<PolicyChangeRequest | undefined> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        const list = await this.listChangeRequests();
+        return list.find((cr) => cr.id === id);
+      } catch {
+        // fallback
+      }
+    }
+    return previewChangeRequests.find((cr) => cr.id === id);
+  },
+
+  async findChangeRequestByIdempotency(key: string): Promise<PolicyChangeRequest | undefined> {
+    const list = await this.listChangeRequests();
+    return list.find((cr) => cr.idempotencyKey === key);
+  },
+
+  async addChangeRequest(cr: PolicyChangeRequest): Promise<void> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        await pool.query(
+          `INSERT INTO change_requests (
+             id, title, change_type, target_policy_id, target_policy_name, payload_json,
+             previous_snapshot, impact_json, status, requested_by_email, requested_by_name, requested_at
+           ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8::jsonb,$9,$10,$11,$12)`,
+          [
+            cr.id,
+            cr.title,
+            cr.changeType,
+            cr.targetPolicyId ?? null,
+            cr.targetPolicyName,
+            JSON.stringify(cr.payload),
+            cr.previousSnapshot ? JSON.stringify(cr.previousSnapshot) : null,
+            JSON.stringify(cr.impact),
+            cr.status,
+            cr.requestedByEmail,
+            cr.requestedByName,
+            new Date(cr.requestedAt),
+          ]
+        );
+        return;
+      } catch {
+        // fallback
+      }
+    }
+    previewChangeRequests.unshift(cr);
+  },
+
+  async updateChangeRequest(
+    cr: PolicyChangeRequest,
+    approvalDecision?: { approverEmail: string; approverName: string; decision: 'Approved' | 'Rejected'; notes?: string }
+  ): Promise<void> {
+    const pool = getPool();
+    if (pool) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query(
+          `UPDATE change_requests
+           SET status = $2,
+               previous_snapshot = COALESCE($3::jsonb, previous_snapshot),
+               approved_by_email = $4,
+               approved_by_name = $5,
+               approved_at = $6,
+               approval_notes = $7,
+               deployed_by_email = $8,
+               deployed_at = $9,
+               idempotency_key = $10,
+               rollback_notes = $11,
+               rolled_back_at = $12
+           WHERE id = $1`,
+          [
+            cr.id,
+            cr.status,
+            cr.previousSnapshot ? JSON.stringify(cr.previousSnapshot) : null,
+            cr.approvedByEmail ?? null,
+            cr.approvedByName ?? null,
+            cr.approvedAt ? new Date(cr.approvedAt) : null,
+            cr.approvalNotes ?? null,
+            cr.deployedByEmail ?? null,
+            cr.deployedAt ? new Date(cr.deployedAt) : null,
+            cr.idempotencyKey ?? null,
+            cr.rollbackNotes ?? null,
+            cr.rolledBackAt ? new Date(cr.rolledBackAt) : null,
+          ]
+        );
+        if (approvalDecision) {
+          await client.query(
+            `INSERT INTO approval_records (change_request_id, approver_email, approver_name, decision, notes)
+             VALUES ($1,$2,$3,$4,$5)`,
+            [
+              cr.id,
+              approvalDecision.approverEmail,
+              approvalDecision.approverName,
+              approvalDecision.decision,
+              approvalDecision.notes ?? null,
+            ]
+          );
+        }
+        await client.query('COMMIT');
+        return;
+      } catch {
+        await client.query('ROLLBACK').catch(() => undefined);
+      } finally {
+        client.release();
+      }
+    }
+    const idx = previewChangeRequests.findIndex((item) => item.id === cr.id);
+    if (idx >= 0) previewChangeRequests[idx] = cr;
+  },
+
+  async listPolicyVersions(policyId?: string): Promise<PolicyVersionRecord[]> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        const res = await pool.query<{
+          id: string;
+          policy_id: string;
+          policy_name: string;
+          version_number: number;
+          snapshot_json: Record<string, unknown>;
+          changed_by: string;
+          change_request_id: string | null;
+          created_at: Date;
+        }>(
+          policyId
+            ? `SELECT id, policy_id, policy_name, version_number, snapshot_json, changed_by, change_request_id, created_at
+               FROM policy_versions WHERE policy_id = $1 ORDER BY version_number DESC`
+            : `SELECT id, policy_id, policy_name, version_number, snapshot_json, changed_by, change_request_id, created_at
+               FROM policy_versions ORDER BY created_at DESC LIMIT 200`,
+          policyId ? [policyId] : []
+        );
+        return res.rows.map((r) => ({
+          id: r.id,
+          policyId: r.policy_id,
+          policyName: r.policy_name,
+          versionNumber: r.version_number,
+          snapshot: r.snapshot_json,
+          changedBy: r.changed_by,
+          changeRequestId: r.change_request_id ?? 'direct',
+          createdAt: safeIso(r.created_at),
+        }));
+      } catch {
+        // fallback
+      }
+    }
+    if (!policyId) return previewPolicyVersions;
+    return previewPolicyVersions.filter((v) => v.policyId === policyId);
+  },
+
+  async addPolicyVersion(record: Omit<PolicyVersionRecord, 'id' | 'versionNumber' | 'createdAt'>): Promise<PolicyVersionRecord> {
+    const existing = await this.listPolicyVersions(record.policyId);
+    const nextVersion = existing.length + 1;
+    const fullRecord: PolicyVersionRecord = {
+      id: `ver-${crypto.randomBytes(4).toString('hex')}`,
+      versionNumber: nextVersion,
+      createdAt: new Date().toISOString(),
+      ...record,
+    };
+
+    const pool = getPool();
+    if (pool) {
+      try {
+        await pool.query(
+          `INSERT INTO policy_versions (id, policy_id, policy_name, version_number, snapshot_json, changed_by, change_request_id, created_at)
+           VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8)`,
+          [
+            fullRecord.id,
+            fullRecord.policyId,
+            fullRecord.policyName,
+            fullRecord.versionNumber,
+            JSON.stringify(fullRecord.snapshot),
+            fullRecord.changedBy,
+            fullRecord.changeRequestId,
+            new Date(fullRecord.createdAt),
+          ]
+        );
+        return fullRecord;
+      } catch {
+        // fallback
+      }
+    }
+    previewPolicyVersions.unshift(fullRecord);
+    return fullRecord;
+  },
+
+  async recordPolicyDeployment(params: {
+    changeRequestId?: string;
+    policyId: string;
+    apiPlane: string;
+    outcome: 'Succeeded' | 'Failed' | 'Rolled Back' | 'Simulated (Mock Mode)';
+    details: string;
+    executedBy: string;
+  }): Promise<void> {
+    const pool = getPool();
+    if (!pool) return;
+    try {
+      await pool.query(
+        `INSERT INTO policy_deployment_history (change_request_id, policy_id, api_plane, outcome, details, executed_by)
+         VALUES ($1,$2,$3,$4,$5,$6)`,
+        [params.changeRequestId ?? null, params.policyId, params.apiPlane, params.outcome, params.details, params.executedBy]
+      );
+    } catch {
+      // ignore if DB unavailable
+    }
+  },
+
+  /* ===========================
+     SYNC JOBS & RBAC ASSIGNMENTS
+     =========================== */
+
+  async listSyncJobs(): Promise<GraphSyncJob[]> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        const res = await pool.query<{
+          id: string;
+          sync_type: GraphSyncJob['syncType'];
+          status: GraphSyncJob['status'];
+          started_at: Date;
+          completed_at: Date | null;
+          devices_synced: number;
+          policies_synced: number;
+          pages_fetched: number;
+          error_message: string | null;
+        }>(
+          `SELECT id, sync_type, status, started_at, completed_at, devices_synced, policies_synced, pages_fetched, error_message
+           FROM graph_sync_jobs ORDER BY started_at DESC LIMIT 50`
+        );
+        return res.rows.map((r) => ({
+          id: r.id,
+          syncType: r.sync_type,
+          status: r.status,
+          startedAt: safeIso(r.started_at),
+          completedAt: r.completed_at ? safeIso(r.completed_at) : undefined,
+          devicesSynced: r.devices_synced,
+          policiesSynced: r.policies_synced,
+          pagesFetched: r.pages_fetched,
+          errorMessage: r.error_message ?? undefined,
+        }));
+      } catch {
+        // fallback
+      }
+    }
+    return previewSyncJobs;
+  },
+
+  async recordSyncJob(job: GraphSyncJob): Promise<void> {
+    previewSyncJobs.unshift(job);
+    if (previewSyncJobs.length > 50) previewSyncJobs.pop();
+
+    const pool = getPool();
+    if (pool) {
+      try {
+        await pool.query(
+          `INSERT INTO graph_sync_jobs (id, sync_type, status, started_at, completed_at, devices_synced, policies_synced, pages_fetched, error_message)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+           ON CONFLICT (id) DO UPDATE SET
+             status = EXCLUDED.status,
+             completed_at = EXCLUDED.completed_at,
+             devices_synced = EXCLUDED.devices_synced,
+             policies_synced = EXCLUDED.policies_synced,
+             pages_fetched = EXCLUDED.pages_fetched,
+             error_message = EXCLUDED.error_message`,
+          [
+            job.id,
+            job.syncType,
+            job.status,
+            new Date(job.startedAt),
+            job.completedAt ? new Date(job.completedAt) : null,
+            job.devicesSynced,
+            job.policiesSynced,
+            job.pagesFetched,
+            job.errorMessage ?? null,
+          ]
+        );
+      } catch {
+        // fallback already updated
+      }
+    }
+  },
+
+  async listRbacMembers(): Promise<RbacMember[]> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        const res = await pool.query<{
+          id: string;
+          display_name: string;
+          email: string;
+          entra_object_id: string;
+          role: AdminRole;
+          department: string;
+          last_sign_in: Date | null;
+          mfa_enabled: boolean;
+        }>(
+          `SELECT id, display_name, email, entra_object_id, role, department, last_sign_in, mfa_enabled
+           FROM rbac_assignments ORDER BY display_name ASC`
+        );
+        return res.rows.map((r) => ({
+          id: r.id,
+          displayName: r.display_name,
+          email: r.email,
+          entraObjectId: r.entra_object_id,
+          role: r.role,
+          department: r.department,
+          lastSignIn: safeIso(r.last_sign_in),
+          mfaEnabled: r.mfa_enabled,
+        }));
+      } catch {
+        // fallback
+      }
+    }
+    return mockStore.rbacMembers;
+  },
+
+  async updateRbacMemberRole(memberId: string, role: AdminRole): Promise<RbacMember | null> {
+    const pool = getPool();
+    if (pool) {
+      try {
+        const res = await pool.query<{
+          id: string;
+          display_name: string;
+          email: string;
+          entra_object_id: string;
+          role: AdminRole;
+          department: string;
+          last_sign_in: Date | null;
+          mfa_enabled: boolean;
+        }>(
+          `UPDATE rbac_assignments SET role = $2 WHERE id = $1
+           RETURNING id, display_name, email, entra_object_id, role, department, last_sign_in, mfa_enabled`,
+          [memberId, role]
+        );
+        if (res.rows[0]) {
+          const r = res.rows[0];
+          return {
+            id: r.id,
+            displayName: r.display_name,
+            email: r.email,
+            entraObjectId: r.entra_object_id,
+            role: r.role,
+            department: r.department,
+            lastSignIn: safeIso(r.last_sign_in),
+            mfaEnabled: r.mfa_enabled,
+          };
+        }
+        return null;
+      } catch {
+        // fallback
+      }
+    }
+    const member = mockStore.rbacMembers.find((m) => m.id === memberId);
+    if (!member) return null;
+    member.role = role;
+    return member;
+  },
+};

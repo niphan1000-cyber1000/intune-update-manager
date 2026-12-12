@@ -1,0 +1,279 @@
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { mockStore } from '../data/mockIntuneStore.ts';
+import { closePool, getPool, isDatabaseConfigured } from './pool.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+let migrationPromise: Promise<boolean> | null = null;
+
+/**
+ * Ensures PostgreSQL schema is applied idempotently when DATABASE_URL is configured.
+ * In mock mode (INTUNE_DATA_SOURCE !== 'graph'), seeds baseline demonstration entities once if empty.
+ */
+export async function ensureDatabaseSchema(): Promise<boolean> {
+  if (!isDatabaseConfigured()) return false;
+  if (migrationPromise) return migrationPromise;
+
+  migrationPromise = (async () => {
+    const pool = getPool();
+    if (!pool) return false;
+
+    const schemaPath = path.join(__dirname, 'schema.sql');
+    const schemaSql = fs.readFileSync(schemaPath, 'utf8');
+    const client = await pool.connect();
+
+    try {
+      await client.query('BEGIN');
+      // Prevent concurrent migrations across horizontally scaled instances
+      await client.query('SELECT pg_advisory_xact_lock(74219011)');
+      await client.query(schemaSql);
+
+      // Seed demo records ONLY if non-live mode and tables are freshly created
+      const isGraphMode = (process.env.INTUNE_DATA_SOURCE || 'mock').toLowerCase() === 'graph';
+      const { rows: groupCountRows } = await client.query<{ cnt: string }>('SELECT COUNT(*)::text AS cnt FROM deployment_groups');
+      const isEmpty = Number(groupCountRows[0]?.cnt || '0') === 0;
+
+      if (!isGraphMode && isEmpty) {
+        for (const grp of mockStore.deploymentGroups) {
+          await client.query(
+            `INSERT INTO deployment_groups (id, entra_group_id, name, tier, description, ring_id, ring_name, maintenance_window, owner_email)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (id) DO NOTHING`,
+            [grp.id, grp.entraGroupId, grp.name, grp.tier, grp.description, grp.ringId, grp.ringName, grp.maintenanceWindow, grp.ownerEmail]
+          );
+        }
+
+        for (const ring of mockStore.updateRings) {
+          await client.query(
+            `INSERT INTO update_rings (
+               id, name, description, api_plane, deployment_group, assigned_group_id,
+               quality_update_deferral_days, feature_update_deferral_days, deadline_quality_days,
+               deadline_feature_days, grace_period_days, auto_restart_behavior,
+               active_hours_start, active_hours_end, allow_windows11_upgrade, status, modified_by, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+             ON CONFLICT (id) DO NOTHING`,
+            [
+              ring.id,
+              ring.name,
+              ring.description,
+              ring.apiPlane,
+              ring.deploymentGroup,
+              ring.assignedGroupId,
+              ring.qualityUpdateDeferralDays,
+              ring.featureUpdateDeferralDays,
+              ring.deadlineForQualityUpdatesDays,
+              ring.deadlineForFeatureUpdatesDays,
+              ring.gracePeriodDays,
+              ring.autoRestartBehavior,
+              ring.activeHoursStart,
+              ring.activeHoursEnd,
+              ring.allowWindows11Upgrade,
+              ring.status,
+              ring.modifiedBy,
+              new Date(ring.lastModified),
+            ]
+          );
+        }
+
+        for (const fp of mockStore.featurePolicies) {
+          await client.query(
+            `INSERT INTO feature_update_policies (
+               id, name, description, api_plane, target_version, rollout_mode, offer_start_date,
+               offer_interval_days, devices_per_offer, assigned_group_id, deployment_group, status,
+               succeeded_count, in_progress_count, failed_count, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+             ON CONFLICT (id) DO NOTHING`,
+            [
+              fp.id,
+              fp.name,
+              fp.description,
+              fp.apiPlane,
+              fp.targetVersion,
+              fp.rolloutMode,
+              fp.offerStartDate,
+              fp.offerIntervalDays ?? null,
+              fp.devicesPerOffer ?? null,
+              fp.assignedGroupId,
+              fp.deploymentGroup,
+              fp.status,
+              fp.succeededCount,
+              fp.inProgressCount,
+              fp.failedCount,
+              new Date(fp.lastModified),
+            ]
+          );
+        }
+
+        for (const qp of mockStore.qualityPolicies) {
+          await client.query(
+            `INSERT INTO quality_update_policies (
+               id, name, description, api_plane, release_id, kb_article, expedite_enabled,
+               days_until_forced_reboot, assigned_group_id, deployment_group, status,
+               installed_count, pending_count, failed_count, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+             ON CONFLICT (id) DO NOTHING`,
+            [
+              qp.id,
+              qp.name,
+              qp.description,
+              qp.apiPlane,
+              qp.releaseId,
+              qp.kbArticle,
+              qp.expediteEnabled,
+              qp.daysUntilForcedReboot,
+              qp.assignedGroupId,
+              qp.deploymentGroup,
+              qp.status,
+              qp.installedCount,
+              qp.pendingCount,
+              qp.failedCount,
+              new Date(qp.lastModified),
+            ]
+          );
+        }
+
+        for (const dp of mockStore.driverPolicies) {
+          await client.query(
+            `INSERT INTO driver_update_policies (
+               id, name, description, api_plane, approval_method, deferral_days,
+               assigned_group_id, deployment_group, approved_drivers_count, pending_review_count, status, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+             ON CONFLICT (id) DO NOTHING`,
+            [
+              dp.id,
+              dp.name,
+              dp.description,
+              dp.apiPlane,
+              dp.approvalMethod,
+              dp.deferralDays,
+              dp.assignedGroupId,
+              dp.deploymentGroup,
+              dp.approvedDriversCount,
+              dp.pendingReviewCount,
+              dp.status,
+              new Date(dp.lastModified),
+            ]
+          );
+        }
+
+        for (const dev of mockStore.devices) {
+          await client.query(
+            `INSERT INTO managed_devices (
+               id, intune_device_id, azure_ad_device_id, device_name, assigned_user, user_principal_name,
+               department, windows_edition, windows_version, os_build, target_version, last_check_in,
+               days_since_check_in, update_status, compliance_status, security_state, deployment_group_id,
+               deployment_group, ring_name, pending_updates_count, last_error_code, last_error_message,
+               bitlocker_encrypted, windows11_eligible
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
+             ON CONFLICT (id) DO NOTHING`,
+            [
+              dev.id,
+              dev.deviceId,
+              dev.azureAdDeviceId,
+              dev.deviceName,
+              dev.assignedUser,
+              dev.userPrincipalName,
+              dev.department,
+              dev.windowsEdition,
+              dev.windowsVersion,
+              dev.osBuild,
+              dev.targetVersion,
+              new Date(dev.lastCheckIn),
+              dev.daysSinceCheckIn,
+              dev.updateStatus,
+              dev.complianceStatus,
+              dev.securityState,
+              dev.deploymentGroupId,
+              dev.deploymentGroup,
+              dev.ringName,
+              dev.pendingUpdatesCount,
+              dev.lastErrorCode ?? null,
+              dev.lastErrorMessage ?? null,
+              dev.bitLockerEncrypted,
+              dev.windows11Eligible,
+            ]
+          );
+
+          for (const h of dev.updateHistory) {
+            await client.query(
+              `INSERT INTO device_update_history (id, device_id, kb_number, title, category, installed_at, result, error_code)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO NOTHING`,
+              [h.id, dev.id, h.kbNumber, h.title, h.category, new Date(h.installedAt), h.result, h.errorCode ?? null]
+            );
+          }
+        }
+
+        for (const member of mockStore.rbacMembers) {
+          await client.query(
+            `INSERT INTO rbac_assignments (id, entra_object_id, display_name, email, role, department, mfa_enabled, last_sign_in)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO NOTHING`,
+            [
+              member.id,
+              member.entraObjectId,
+              member.displayName,
+              member.email,
+              member.role,
+              member.department,
+              member.mfaEnabled,
+              new Date(member.lastSignIn),
+            ]
+          );
+        }
+
+        for (const alert of mockStore.notifications) {
+          await client.query(
+            `INSERT INTO operational_alerts (id, severity, category, title, message, affected_count, created_at, acknowledged, recommended_action, related_module)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (id) DO NOTHING`,
+            [
+              alert.id,
+              alert.severity,
+              alert.category,
+              alert.title,
+              alert.message,
+              alert.affectedCount,
+              new Date(alert.createdAt),
+              alert.acknowledged,
+              alert.recommendedAction,
+              alert.relatedModule,
+            ]
+          );
+        }
+
+        await client.query(
+          `INSERT INTO system_settings (key, settings_json) VALUES ('global', $1::jsonb) ON CONFLICT (key) DO NOTHING`,
+          [JSON.stringify(mockStore.settings)]
+        );
+      }
+
+      await client.query('COMMIT');
+      return true;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      console.error('[Database Migration Error]', err instanceof Error ? err.message : err);
+      migrationPromise = null;
+      return false;
+    } finally {
+      client.release();
+    }
+  })();
+
+  return migrationPromise;
+}
+
+const isEntryFile =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
+if (isEntryFile) {
+  ensureDatabaseSchema()
+    .then(async (ok) => {
+      console.log(ok ? 'PostgreSQL schema migration complete.' : 'Skipped: DATABASE_URL not configured.');
+      await closePool();
+      process.exit(ok ? 0 : 0);
+    })
+    .catch(async (err) => {
+      console.error('Migration failed:', err);
+      await closePool();
+      process.exit(1);
+    });
+}

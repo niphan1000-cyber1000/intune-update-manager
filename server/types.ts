@@ -223,3 +223,78 @@ export interface SessionUser {
   authMode: 'demo-session' | 'entra-id-oauth';
   scopes: string[];
 }
+
+export type ChangeRequestStatus =
+  | 'Pending Approval'
+  | 'Approved'
+  | 'Deployed'
+  | 'Rejected'
+  | 'Rolled Back';
+
+export interface ChangeRequestImpact {
+  targetGroup: DeploymentGroupType;
+  affectedDevicesCount: number;
+  apiPlane: ApiPlane;
+  conflictDetected: boolean;
+  conflictSummary?: string;
+}
+
+export interface PolicyChangeRequest {
+  id: string;
+  title: string;
+  changeType: 'Create Update Ring' | 'Modify Update Ring' | 'Create Feature Policy' | 'Create Quality Policy' | 'Approve Driver Batch' | 'Reassign Deployment Group';
+  targetPolicyId?: string;
+  targetPolicyName: string;
+  payload: Record<string, unknown>;
+  previousSnapshot?: Record<string, unknown>;
+  impact: ChangeRequestImpact;
+  status: ChangeRequestStatus;
+  requestedByEmail: string;
+  requestedByName: string;
+  requestedAt: string;
+  approvedByEmail?: string;
+  approvedByName?: string;
+  approvedAt?: string;
+  approvalNotes?: string;
+  deployedByEmail?: string;
+  deployedAt?: string;
+  idempotencyKey?: string;
+  rollbackNotes?: string;
+  rolledBackAt?: string;
+}
+
+export interface PolicyVersionRecord {
+  id: string;
+  policyId: string;
+  policyName: string;
+  versionNumber: number;
+  snapshot: Record<string, unknown>;
+  changedBy: string;
+  changeRequestId: string;
+  createdAt: string;
+}
+
+export interface GraphSyncJob {
+  id: string;
+  syncType: 'Initial Full' | 'Delta Incremental' | 'Manual';
+  status: 'Succeeded' | 'Failed' | 'Running' | 'Skipped (Mock Mode)';
+  startedAt: string;
+  completedAt?: string;
+  devicesSynced: number;
+  policiesSynced: number;
+  pagesFetched: number;
+  errorMessage?: string;
+}
+
+export interface GraphConnectionHealth {
+  configured: boolean;
+  authenticated: boolean;
+  connected: boolean;
+  syncing: boolean;
+  healthy: boolean;
+  circuitBreakerState: 'CLOSED' | 'OPEN' | 'HALF_OPEN';
+  lastProbeAt: string | null;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+}
+

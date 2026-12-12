@@ -1,0 +1,50 @@
+# Architecture Blueprint — Intune Update Manager
+
+## 1. Executive Summary
+Intune Update Manager is a single-tenant enterprise control plane for IT Administrators to monitor Windows 10/11 update compliance, diagnose Windows Update Agent errors, orchestrate Windows Update for Business (WUfB) deployment rings, enforce change-approval governance, and export audit-ready compliance reports.
+
+## 2. System Context & Trust Boundaries
+
+```text
++-----------------------------------------------------------------------+
+|  Browser Client (React 19 + TypeScript + Tailwind CSS)                |
+|  - Zero Microsoft client secrets or Graph tokens in browser memory    |
+|  - Sends Authorization: Bearer / HttpOnly Session + X-Requested-With  |
++-----------------------------------+-----------------------------------+
+                                    | HTTPS (TLS 1.2+)
+                                    v
++-----------------------------------------------------------------------+
+|  Express API Server (Node.js + TypeScript)                            |
+|  - Helmet Security Headers, Rate Limiting, Correlation ID             |
+|  - Entra ID OIDC + PKCE Auth / Single-Tenant Verification             |
+|  - RBAC Enforcement + Separation of Duties (Approval Governance)      |
+|  - Zod Schema Input Validation + Idempotency Keys                     |
++----------+------------------------+------------------------+----------+
+           |                        |                        |
+           v                        v                        v
++------------------+   +-------------------------+   +------------------+
+| PostgreSQL       |   | Graph Sync Worker       |   | Immutable Audit  |
+| System of Record |   | (Pagination, 429 Retry, |   | Trail & Events   |
+| (pg Pool + SQL)  |   |  Circuit Breaker)       |   | (Append-only)    |
++------------------+   +------------+------------+   +------------------+
+                                    |
+                                    v
++-----------------------------------------------------------------------+
+|  Microsoft Entra ID & Microsoft Graph API                             |
+|  - Plane 1: Intune Device Management (/deviceManagement/*)            |
+|  - Plane 2: WUfB Deployment Service (/admin/windows/updates/*)        |
++-----------------------------------------------------------------------+
+```
+
+## 3. Core Architectural Principles
+1. **Honest Telemetry & Data Source Separation**: Live Graph mode (`microsoft-graph-live`) is never reported until Entra credentials are configured, tokens are acquired, and a live Graph probe succeeds. Connection states are tracked independently (`configured`, `authenticated`, `connected`, `syncing`, `healthy`).
+2. **API Plane Separation**: Intune Update Rings (`deviceConfigurations`) and WUfB Deployment Service policies (`/admin/windows/updates/deployments`) are modeled separately with automatic conflict detection when Feature Deferral > 0 overlaps with a Feature Update policy.
+3. **PostgreSQL as System of Record**: Devices, policies, policy versions, change requests, approval records, sync jobs, and append-only audit logs are persisted via parameterized PostgreSQL queries (`DATABASE_URL`), with an explicit non-production preview fallback when running without a database.
+4. **Governance & Separation of Duties**: Production policy modifications flow through `Create Change Request -> Impact Analysis -> Independent Approval -> Idempotent Deployment -> Monitoring -> Configuration Rollback`.
+
+## 4. Target Azure Enterprise Hosting Topology
+- **Identity**: Microsoft Entra ID (Single-Tenant OIDC + Conditional Access + MFA)
+- **Compute**: Azure App Service (Web + API) & Azure Container Apps Jobs (Scheduled Graph Sync Worker)
+- **Database**: Azure Database for PostgreSQL Flexible Server (Private Endpoint, PITR backups)
+- **Secrets**: Azure Key Vault + Managed Identity (zero secrets in code or client bundles)
+- **Messaging & Observability**: Azure Service Bus + Application Insights + Log Analytics + Azure Front Door WAF
