@@ -208,3 +208,43 @@ resource "azurerm_role_assignment" "app_kv_secrets_user" {
   role_definition_name = "Key Vault Secrets User"
   principal_id         = azurerm_container_app.app.identity[0].principal_id
 }
+
+# Encrypted Azure Storage Account for DR PostgreSQL Backups & Cold Audit Archives (R2.3 / R2.4)
+resource "azurerm_storage_account" "dr_backups" {
+  name                            = substr(lower("stintuneum${var.environment == "production" ? "prod" : "stg"}${var.resource_suffix}"), 0, 24)
+  resource_group_name             = azurerm_resource_group.main.name
+  location                        = azurerm_resource_group.main.location
+  account_tier                    = "Standard"
+  account_replication_type        = var.environment == "production" ? "GRS" : "LRS"
+  https_traffic_only_enabled      = true
+  min_tls_version                 = "TLS1_2"
+  allow_nested_items_to_be_public = false
+
+  blob_properties {
+    versioning_enabled = true
+    delete_retention_policy {
+      days = 30
+    }
+    container_delete_retention_policy {
+      days = 30
+    }
+  }
+
+  tags = {
+    application = "intune-update-manager"
+    environment = var.environment
+    purpose     = "dr-encrypted-backups"
+  }
+}
+
+resource "azurerm_storage_container" "dr_backups" {
+  name                  = "dr-backups"
+  storage_account_id    = azurerm_storage_account.dr_backups.id
+  container_access_type = "private"
+}
+
+resource "azurerm_role_assignment" "app_dr_storage_blob" {
+  scope                = azurerm_storage_account.dr_backups.id
+  role_definition_name = "Storage Blob Data Contributor"
+  principal_id         = azurerm_container_app.app.identity[0].principal_id
+}

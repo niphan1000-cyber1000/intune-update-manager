@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -6,14 +7,127 @@ import { closePool, getPool, isDatabaseConfigured } from './pool.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const MIGRATIONS_DIR = path.join(__dirname, 'migrations');
 
 let migrationPromise: Promise<boolean> | null = null;
 
+export interface MigrationDescriptor {
+  version: string;
+  filename: string;
+  filePath: string;
+  sql: string;
+  checksumSha256: string;
+}
+
+export interface MigrationStatusEntry {
+  version: string;
+  filename: string;
+  checksumSha256: string;
+  applied: boolean;
+  appliedAt: string | null;
+  executionMs: number | null;
+  checksumMatch: boolean;
+}
+
+export function discoverMigrations(): MigrationDescriptor[] {
+  if (!fs.existsSync(MIGRATIONS_DIR)) {
+    throw new Error(`Migrations directory not found: ${MIGRATIONS_DIR}`);
+  }
+  const files = fs
+    .readdirSync(MIGRATIONS_DIR)
+    .filter((f) => /^\d+_.*\.sql$/i.test(f))
+    .sort((a, b) => a.localeCompare(b, 'en'));
+
+  return files.map((filename) => {
+    const filePath = path.join(MIGRATIONS_DIR, filename);
+    const sql = fs.readFileSync(filePath, 'utf8');
+    const version = filename.replace(/\.sql$/i, '');
+    const checksumSha256 = crypto.createHash('sha256').update(sql, 'utf8').digest('hex');
+    return { version, filename, filePath, sql, checksumSha256 };
+  });
+}
+
+export async function getMigrationStatus(): Promise<{
+  configured: boolean;
+  migrations: MigrationStatusEntry[];
+  pendingCount: number;
+  checksumMismatches: string[];
+}> {
+  const local = discoverMigrations();
+  if (!isDatabaseConfigured()) {
+    return {
+      configured: false,
+      migrations: local.map((m) => ({
+        version: m.version,
+        filename: m.filename,
+        checksumSha256: m.checksumSha256,
+        applied: false,
+        appliedAt: null,
+        executionMs: null,
+        checksumMatch: true,
+      })),
+      pendingCount: local.length,
+      checksumMismatches: [],
+    };
+  }
+
+  const pool = getPool();
+  if (!pool) {
+    throw new Error('Failed to initialize PostgreSQL pool for migration status check.');
+  }
+
+  const tableExistsRes = await pool.query<{ exists: boolean }>(
+    `SELECT to_regclass('public.schema_migrations') IS NOT NULL AS exists`
+  );
+  const appliedMap = new Map<string, { checksum: string; appliedAt: string; executionMs: number }>();
+
+  if (tableExistsRes.rows[0]?.exists) {
+    const rowsRes = await pool.query<{
+      version: string;
+      checksum_sha256: string;
+      applied_at: Date;
+      execution_ms: number;
+    }>(`SELECT version, checksum_sha256, applied_at, execution_ms FROM schema_migrations ORDER BY version ASC`);
+    for (const r of rowsRes.rows) {
+      appliedMap.set(r.version, {
+        checksum: r.checksum_sha256.trim(),
+        appliedAt: new Date(r.applied_at).toISOString(),
+        executionMs: r.execution_ms,
+      });
+    }
+  }
+
+  const checksumMismatches: string[] = [];
+  const entries: MigrationStatusEntry[] = local.map((m) => {
+    const rec = appliedMap.get(m.version);
+    const checksumMatch = rec ? rec.checksum === m.checksumSha256 : true;
+    if (rec && !checksumMatch) {
+      checksumMismatches.push(m.filename);
+    }
+    return {
+      version: m.version,
+      filename: m.filename,
+      checksumSha256: m.checksumSha256,
+      applied: Boolean(rec),
+      appliedAt: rec?.appliedAt ?? null,
+      executionMs: rec?.executionMs ?? null,
+      checksumMatch,
+    };
+  });
+
+  return {
+    configured: true,
+    migrations: entries,
+    pendingCount: entries.filter((e) => !e.applied).length,
+    checksumMismatches,
+  };
+}
+
 /**
- * Ensures PostgreSQL schema is applied idempotently when DATABASE_URL is configured.
+ * Applies versioned SQL migrations idempotently using PostgreSQL advisory locks and SHA-256 checksum validation.
  * In mock mode (INTUNE_DATA_SOURCE !== 'graph'), seeds baseline demonstration entities once if empty.
  */
-export async function ensureDatabaseSchema(options?: { required?: boolean }): Promise<boolean> {
+export async function ensureDatabaseSchema(options?: { required?: boolean; force?: boolean }): Promise<boolean> {
   const required = options?.required ?? (process.env.NODE_ENV || '').toLowerCase() === 'production';
   if (!isDatabaseConfigured()) {
     if (required) {
@@ -21,7 +135,7 @@ export async function ensureDatabaseSchema(options?: { required?: boolean }): Pr
     }
     return false;
   }
-  if (migrationPromise) return migrationPromise;
+  if (migrationPromise && !options?.force) return migrationPromise;
 
   migrationPromise = (async () => {
     const pool = getPool();
@@ -32,15 +146,52 @@ export async function ensureDatabaseSchema(options?: { required?: boolean }): Pr
       return false;
     }
 
-    const schemaPath = path.join(__dirname, 'schema.sql');
-    const schemaSql = fs.readFileSync(schemaPath, 'utf8');
+    const migrations = discoverMigrations();
     const client = await pool.connect();
 
     try {
       await client.query('BEGIN');
       // Prevent concurrent migrations across horizontally scaled instances
       await client.query('SELECT pg_advisory_xact_lock(74219011)');
-      await client.query(schemaSql);
+
+      await client.query(`
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+          version         VARCHAR(64) PRIMARY KEY,
+          filename        VARCHAR(255) NOT NULL,
+          checksum_sha256 CHAR(64) NOT NULL,
+          execution_ms    INT NOT NULL DEFAULT 0,
+          applied_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
+
+      const existingRes = await client.query<{ version: string; checksum_sha256: string }>(
+        'SELECT version, checksum_sha256 FROM schema_migrations'
+      );
+      const appliedChecksums = new Map(
+        existingRes.rows.map((r) => [r.version, r.checksum_sha256.trim()])
+      );
+
+      for (const mig of migrations) {
+        const prevChecksum = appliedChecksums.get(mig.version);
+        if (prevChecksum) {
+          if (prevChecksum !== mig.checksumSha256) {
+            throw new Error(
+              `Migration checksum mismatch for ${mig.filename}: applied=${prevChecksum}, disk=${mig.checksumSha256}. Create a new migration instead of editing applied files.`
+            );
+          }
+          continue;
+        }
+
+        const startedMs = Date.now();
+        await client.query(mig.sql);
+        const executionMs = Date.now() - startedMs;
+
+        await client.query(
+          `INSERT INTO schema_migrations (version, filename, checksum_sha256, execution_ms)
+           VALUES ($1, $2, $3, $4)`,
+          [mig.version, mig.filename, mig.checksumSha256, executionMs]
+        );
+      }
 
       // Seed demo records ONLY if non-live mode, non-production, and tables are freshly created
       const isProd = (process.env.NODE_ENV || '').toLowerCase() === 'production';
@@ -281,22 +432,36 @@ export async function ensureDatabaseSchema(options?: { required?: boolean }): Pr
 const isEntryFile =
   process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
 if (isEntryFile) {
-  const requireDb =
-    process.argv.includes('--require-db') || (process.env.NODE_ENV || '').toLowerCase() === 'production';
-  ensureDatabaseSchema({ required: requireDb })
-    .then(async (ok) => {
-      if (!ok && requireDb) {
-        console.error('Migration failed: DATABASE_URL is required.');
+  if (process.argv.includes('--status')) {
+    getMigrationStatus()
+      .then(async (status) => {
+        console.log(JSON.stringify(status, null, 2));
+        await closePool();
+        process.exit(status.checksumMismatches.length > 0 ? 1 : 0);
+      })
+      .catch(async (err) => {
+        console.error('Migration status failed:', err instanceof Error ? err.message : err);
         await closePool();
         process.exit(1);
-      }
-      console.log(ok ? 'PostgreSQL schema migration complete.' : 'Skipped: DATABASE_URL not configured.');
-      await closePool();
-      process.exit(0);
-    })
-    .catch(async (err) => {
-      console.error('Migration failed:', err instanceof Error ? err.message : err);
-      await closePool();
-      process.exit(1);
-    });
+      });
+  } else {
+    const requireDb =
+      process.argv.includes('--require-db') || (process.env.NODE_ENV || '').toLowerCase() === 'production';
+    ensureDatabaseSchema({ required: requireDb })
+      .then(async (ok) => {
+        if (!ok && requireDb) {
+          console.error('Migration failed: DATABASE_URL is required.');
+          await closePool();
+          process.exit(1);
+        }
+        console.log(ok ? 'PostgreSQL versioned migrations complete.' : 'Skipped: DATABASE_URL not configured.');
+        await closePool();
+        process.exit(0);
+      })
+      .catch(async (err) => {
+        console.error('Migration failed:', err instanceof Error ? err.message : err);
+        await closePool();
+        process.exit(1);
+      });
+  }
 }

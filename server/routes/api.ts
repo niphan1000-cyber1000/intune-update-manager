@@ -1,7 +1,9 @@
 import crypto from 'crypto';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import { isStrictNoMockFallback } from '../config/envValidation.ts';
 import { isSameEntraGroupTarget } from '../data/mockIntuneStore.ts';
+import { runDataRetentionMaintenance } from '../db/maintenance.ts';
+import { getMigrationStatus } from '../db/migrate.ts';
 import { verifyDatabaseHealth } from '../db/pool.ts';
 import { repository } from '../db/repository.ts';
 import {
@@ -61,6 +63,29 @@ import type {
 
 export const apiRouter = express.Router();
 
+function wrapAsyncHandler(fn: unknown) {
+  if (typeof fn !== 'function' || fn.length === 4) return fn;
+  return function wrappedHandler(req: Request, res: Response, next: NextFunction) {
+    try {
+      const result = (fn as (...args: unknown[]) => unknown)(req, res, next);
+      if (result && typeof (result as Promise<unknown>).catch === 'function') {
+        (result as Promise<unknown>).catch(next);
+      }
+      return result;
+    } catch (err) {
+      next(err);
+    }
+  };
+}
+
+for (const method of ['get', 'post', 'patch', 'put', 'delete'] as const) {
+  const original = apiRouter[method].bind(apiRouter);
+  (apiRouter[method] as unknown as (...args: unknown[]) => unknown) = (
+    routePath: unknown,
+    ...handlers: unknown[]
+  ) => original(routePath as string, ...(handlers.map(wrapAsyncHandler) as never[]));
+}
+
 const IDEMPOTENCY_KEY_REGEX = /^[a-zA-Z0-9._:-]{8,128}$/;
 const inFlightCrMutations = new Set<string>();
 
@@ -79,13 +104,13 @@ function getTrustedClientIp(req: Request): string {
   return ip.replace(/^::ffff:/, '');
 }
 
-async function appendAuditLog(
+function buildAuditEntry(
   req: AuthenticatedRequest,
   entry: Omit<
     AuditLogEntry,
     'id' | 'timestamp' | 'actorName' | 'actorEmail' | 'actorRole' | 'sourceIp' | 'dataSource'
   >
-): Promise<AuditLogEntry> {
+): AuditLogEntry {
   const graphStatus = getGraphIntegrationStatus();
   const actor = req.sessionUser ?? {
     displayName: 'Anonymous',
@@ -93,7 +118,7 @@ async function appendAuditLog(
     role: 'Compliance Auditor' as AdminRole,
   };
 
-  const log: AuditLogEntry = {
+  return {
     id: `aud-${crypto.randomBytes(4).toString('hex')}`,
     timestamp: new Date().toISOString(),
     actorName: actor.displayName,
@@ -103,7 +128,16 @@ async function appendAuditLog(
     dataSource: graphStatus.activeMode,
     ...entry,
   };
+}
 
+async function appendAuditLog(
+  req: AuthenticatedRequest,
+  entry: Omit<
+    AuditLogEntry,
+    'id' | 'timestamp' | 'actorName' | 'actorEmail' | 'actorRole' | 'sourceIp' | 'dataSource'
+  >
+): Promise<AuditLogEntry> {
+  const log = buildAuditEntry(req, entry);
   await repository.appendAuditLog(log, req.correlationId);
   return log;
 }
@@ -612,14 +646,21 @@ apiRouter.patch(
       updates.push(`staleDeviceThresholdDays=${body.staleDeviceThresholdDays}`);
     }
 
-    const settings = await repository.updateSystemSettings(patch);
-
-    await appendAuditLog(req, {
-      action: 'Updated System Settings',
-      targetType: 'System Setting',
-      targetName: 'Application Safeguards',
-      result: 'Success',
-      details: updates.length > 0 ? `Modified: ${updates.join(', ')}` : 'No changes applied.',
+    const settings = await repository.withAuditTransaction(async (tx) => {
+      const updated = await repository.updateSystemSettings(patch, tx);
+      return {
+        result: updated,
+        audit: {
+          entry: buildAuditEntry(req, {
+            action: 'Updated System Settings',
+            targetType: 'System Setting',
+            targetName: 'Application Safeguards',
+            result: 'Success',
+            details: updates.length > 0 ? `Modified: ${updates.join(', ')}` : 'No changes applied.',
+          }),
+          correlationId: req.correlationId,
+        },
+      };
     });
 
     res.json({ settings, meta: await buildMeta() });
@@ -872,21 +913,31 @@ apiRouter.post(
       modifiedBy: req.sessionUser?.email ?? 'admin@contoso-th.com',
     };
 
-    await repository.saveUpdateRing(newRing);
-    await repository.addPolicyVersion({
-      policyId: newRing.id,
-      policyName: newRing.name,
-      snapshot: { ...newRing },
-      changedBy: newRing.modifiedBy,
-      changeRequestId: 'direct-sandbox',
-    });
-
-    await appendAuditLog(req, {
-      action: 'Created Update Ring Policy',
-      targetType: 'Update Ring',
-      targetName: newRing.name,
-      result: 'Success',
-      details: `Group: ${newRing.deploymentGroup}, Quality Deferral: ${newRing.qualityUpdateDeferralDays}d, Feature Deferral: ${newRing.featureUpdateDeferralDays}d, Deadline: ${newRing.deadlineForQualityUpdatesDays}d.`,
+    await repository.withAuditTransaction(async (tx) => {
+      await repository.saveUpdateRing(newRing, tx);
+      await repository.addPolicyVersion(
+        {
+          policyId: newRing.id,
+          policyName: newRing.name,
+          snapshot: { ...newRing },
+          changedBy: newRing.modifiedBy,
+          changeRequestId: 'direct-sandbox',
+        },
+        tx
+      );
+      return {
+        result: newRing,
+        audit: {
+          entry: buildAuditEntry(req, {
+            action: 'Created Update Ring Policy',
+            targetType: 'Update Ring',
+            targetName: newRing.name,
+            result: 'Success',
+            details: `Group: ${newRing.deploymentGroup}, Quality Deferral: ${newRing.qualityUpdateDeferralDays}d, Feature Deferral: ${newRing.featureUpdateDeferralDays}d, Deadline: ${newRing.deadlineForQualityUpdatesDays}d.`,
+          }),
+          correlationId: req.correlationId,
+        },
+      };
     });
 
     res.status(201).json({
@@ -932,21 +983,31 @@ apiRouter.patch(
     ring.lastModified = new Date().toISOString();
     ring.modifiedBy = req.sessionUser?.email ?? ring.modifiedBy;
 
-    await repository.saveUpdateRing(ring);
-    await repository.addPolicyVersion({
-      policyId: ring.id,
-      policyName: ring.name,
-      snapshot: { ...ring },
-      changedBy: ring.modifiedBy,
-      changeRequestId: 'direct-sandbox',
-    });
-
-    await appendAuditLog(req, {
-      action: 'Modified Update Ring Policy',
-      targetType: 'Update Ring',
-      targetName: ring.name,
-      result: 'Success',
-      details: `Status: ${ring.status}, Quality Deferral: ${ring.qualityUpdateDeferralDays}d, Feature Deferral: ${ring.featureUpdateDeferralDays}d, Deadline: ${ring.deadlineForQualityUpdatesDays}d.`,
+    await repository.withAuditTransaction(async (tx) => {
+      await repository.saveUpdateRing(ring, tx);
+      await repository.addPolicyVersion(
+        {
+          policyId: ring.id,
+          policyName: ring.name,
+          snapshot: { ...ring },
+          changedBy: ring.modifiedBy,
+          changeRequestId: 'direct-sandbox',
+        },
+        tx
+      );
+      return {
+        result: ring,
+        audit: {
+          entry: buildAuditEntry(req, {
+            action: 'Modified Update Ring Policy',
+            targetType: 'Update Ring',
+            targetName: ring.name,
+            result: 'Success',
+            details: `Status: ${ring.status}, Quality Deferral: ${ring.qualityUpdateDeferralDays}d, Feature Deferral: ${ring.featureUpdateDeferralDays}d, Deadline: ${ring.deadlineForQualityUpdatesDays}d.`,
+          }),
+          correlationId: req.correlationId,
+        },
+      };
     });
 
     res.json({
@@ -986,13 +1047,21 @@ apiRouter.post(
       lastModified: new Date().toISOString(),
     };
 
-    await repository.saveFeaturePolicy(newPolicy);
-    await appendAuditLog(req, {
-      action: 'Created Feature Update Policy',
-      targetType: 'Feature Policy',
-      targetName: newPolicy.name,
-      result: 'Success',
-      details: `Target: ${newPolicy.targetVersion}, Group: ${newPolicy.deploymentGroup}, Mode: ${newPolicy.rolloutMode}.`,
+    await repository.withAuditTransaction(async (tx) => {
+      await repository.saveFeaturePolicy(newPolicy, tx);
+      return {
+        result: newPolicy,
+        audit: {
+          entry: buildAuditEntry(req, {
+            action: 'Created Feature Update Policy',
+            targetType: 'Feature Policy',
+            targetName: newPolicy.name,
+            result: 'Success',
+            details: `Target: ${newPolicy.targetVersion}, Group: ${newPolicy.deploymentGroup}, Mode: ${newPolicy.rolloutMode}.`,
+          }),
+          correlationId: req.correlationId,
+        },
+      };
     });
 
     res.status(201).json({
@@ -1033,13 +1102,21 @@ apiRouter.post(
       lastModified: new Date().toISOString(),
     };
 
-    await repository.saveQualityPolicy(newPolicy);
-    await appendAuditLog(req, {
-      action: 'Created Quality Update Policy',
-      targetType: 'Quality Policy',
-      targetName: newPolicy.name,
-      result: 'Success',
-      details: `Release: ${newPolicy.releaseId} (${newPolicy.kbArticle}), Expedite: ${newPolicy.expediteEnabled}, Reboot Deadline: ${newPolicy.daysUntilForcedReboot}d.`,
+    await repository.withAuditTransaction(async (tx) => {
+      await repository.saveQualityPolicy(newPolicy, tx);
+      return {
+        result: newPolicy,
+        audit: {
+          entry: buildAuditEntry(req, {
+            action: 'Created Quality Update Policy',
+            targetType: 'Quality Policy',
+            targetName: newPolicy.name,
+            result: 'Success',
+            details: `Release: ${newPolicy.releaseId} (${newPolicy.kbArticle}), Expedite: ${newPolicy.expediteEnabled}, Reboot Deadline: ${newPolicy.daysUntilForcedReboot}d.`,
+          }),
+          correlationId: req.correlationId,
+        },
+      };
     });
 
     res.status(201).json({ policy: newPolicy, meta: await buildMeta() });
@@ -1080,13 +1157,21 @@ apiRouter.patch(
     }
     policy.lastModified = new Date().toISOString();
 
-    await repository.saveDriverPolicy(policy);
-    await appendAuditLog(req, {
-      action: 'Updated Driver Update Policy',
-      targetType: 'Driver Policy',
-      targetName: policy.name,
-      result: 'Success',
-      details: `Approval Method: ${policy.approvalMethod}, Status: ${policy.status}, Approved Drivers: ${policy.approvedDriversCount}.`,
+    await repository.withAuditTransaction(async (tx) => {
+      await repository.saveDriverPolicy(policy, tx);
+      return {
+        result: policy,
+        audit: {
+          entry: buildAuditEntry(req, {
+            action: 'Updated Driver Update Policy',
+            targetType: 'Driver Policy',
+            targetName: policy.name,
+            result: 'Success',
+            details: `Approval Method: ${policy.approvalMethod}, Status: ${policy.status}, Approved Drivers: ${policy.approvedDriversCount}.`,
+          }),
+          correlationId: req.correlationId,
+        },
+      };
     });
 
     res.json({ policy, meta: await buildMeta() });
@@ -1179,13 +1264,21 @@ apiRouter.post(
       requestedAt: new Date().toISOString(),
     };
 
-    await repository.addChangeRequest(cr);
-    await appendAuditLog(req, {
-      action: 'Submitted Policy Change Request',
-      targetType: 'Update Ring',
-      targetName: `${cr.id}: ${cr.title}`,
-      result: 'Success',
-      details: `Impact: ${cr.impact.affectedDevicesCount} devices (${cr.impact.targetGroup}). Conflict: ${cr.impact.conflictDetected}.`,
+    await repository.withAuditTransaction(async (tx) => {
+      await repository.addChangeRequest(cr, tx);
+      return {
+        result: cr,
+        audit: {
+          entry: buildAuditEntry(req, {
+            action: 'Submitted Policy Change Request',
+            targetType: 'Update Ring',
+            targetName: `${cr.id}: ${cr.title}`,
+            result: 'Success',
+            details: `Impact: ${cr.impact.affectedDevicesCount} devices (${cr.impact.targetGroup}). Conflict: ${cr.impact.conflictDetected}.`,
+          }),
+          correlationId: req.correlationId,
+        },
+      };
     });
 
     res.status(201).json({ changeRequest: cr, meta: await buildMeta() });
@@ -1237,19 +1330,30 @@ apiRouter.post(
     cr.approvedAt = new Date().toISOString();
     cr.approvalNotes = parsed.notes;
 
-    await repository.updateChangeRequest(cr, {
-      approverEmail: cr.approvedByEmail || 'admin@tenant',
-      approverName: cr.approvedByName || 'Administrator',
-      decision: parsed.decision,
-      notes: parsed.notes,
-    });
-
-    await appendAuditLog(req, {
-      action: `${parsed.decision} Policy Change Request`,
-      targetType: 'Update Ring',
-      targetName: `${cr.id}: ${cr.title}`,
-      result: 'Success',
-      details: parsed.notes || `Decision ${parsed.decision} recorded by ${cr.approvedByEmail}.`,
+    await repository.withAuditTransaction(async (tx) => {
+      await repository.updateChangeRequest(
+        cr,
+        {
+          approverEmail: cr.approvedByEmail || 'admin@tenant',
+          approverName: cr.approvedByName || 'Administrator',
+          decision: parsed.decision,
+          notes: parsed.notes,
+        },
+        tx
+      );
+      return {
+        result: cr,
+        audit: {
+          entry: buildAuditEntry(req, {
+            action: `${parsed.decision} Policy Change Request`,
+            targetType: 'Update Ring',
+            targetName: `${cr.id}: ${cr.title}`,
+            result: 'Success',
+            details: parsed.notes || `Decision ${parsed.decision} recorded by ${cr.approvedByEmail}.`,
+          }),
+          correlationId: req.correlationId,
+        },
+      };
     });
 
     res.json({ changeRequest: cr, meta: await buildMeta() });
@@ -1345,125 +1449,157 @@ apiRouter.post(
         return;
       }
 
-      if (cr.changeType === 'Modify Update Ring' && targetRing) {
-        cr.previousSnapshot = { ...targetRing };
-        if (typeof cr.payload.featureUpdateDeferralDays === 'number') {
-          targetRing.featureUpdateDeferralDays = cr.payload.featureUpdateDeferralDays;
-        }
-        if (typeof cr.payload.qualityUpdateDeferralDays === 'number') {
-          targetRing.qualityUpdateDeferralDays = cr.payload.qualityUpdateDeferralDays;
-        }
-        if (cr.payload.status === 'Active' || cr.payload.status === 'Paused') {
-          targetRing.status = cr.payload.status;
-        }
-        targetRing.lastModified = new Date().toISOString();
-        targetRing.modifiedBy = actorEmail;
+      await repository.withAuditTransaction(async (tx) => {
+        if (cr.changeType === 'Modify Update Ring' && targetRing) {
+          cr.previousSnapshot = { ...targetRing };
+          if (typeof cr.payload.featureUpdateDeferralDays === 'number') {
+            targetRing.featureUpdateDeferralDays = cr.payload.featureUpdateDeferralDays;
+          }
+          if (typeof cr.payload.qualityUpdateDeferralDays === 'number') {
+            targetRing.qualityUpdateDeferralDays = cr.payload.qualityUpdateDeferralDays;
+          }
+          if (cr.payload.status === 'Active' || cr.payload.status === 'Paused') {
+            targetRing.status = cr.payload.status;
+          }
+          targetRing.lastModified = new Date().toISOString();
+          targetRing.modifiedBy = actorEmail;
 
-        await repository.saveUpdateRing(targetRing);
-        await repository.addPolicyVersion({
-          policyId: targetRing.id,
-          policyName: targetRing.name,
-          snapshot: { ...targetRing },
-          changedBy: targetRing.modifiedBy,
-          changeRequestId: cr.id,
-        });
-      } else if (cr.changeType === 'Create Update Ring') {
-        const groups = await repository.listDeploymentGroups();
-        const grp = groups.find((g) => g.tier === cr.impact.targetGroup);
-        const createdRing: UpdateRingPolicy = {
-          id: deployResult.graphPolicyId || `ring-${crypto.randomBytes(4).toString('hex')}`,
-          name: cr.targetPolicyName,
-          description: String(cr.payload.description || 'Enterprise Windows Update ring'),
-          apiPlane: 'Intune WUfB Ring API',
-          deploymentGroup: cr.impact.targetGroup,
-          assignedGroupId:
-            typeof cr.payload.assignedGroupId === 'string' && cr.payload.assignedGroupId
-              ? cr.payload.assignedGroupId
-              : grp?.entraGroupId || 'aad-grp-002-production',
-          qualityUpdateDeferralDays: Number(cr.payload.qualityUpdateDeferralDays ?? 5),
-          featureUpdateDeferralDays: Number(cr.payload.featureUpdateDeferralDays ?? 0),
-          deadlineForQualityUpdatesDays: Number(cr.payload.deadlineForQualityUpdatesDays ?? 5),
-          deadlineForFeatureUpdatesDays: Number(cr.payload.deadlineForFeatureUpdatesDays ?? 14),
-          gracePeriodDays: Number(cr.payload.gracePeriodDays ?? 2),
-          autoRestartBehavior:
-            (cr.payload.autoRestartBehavior as UpdateRingPolicy['autoRestartBehavior']) ||
-            'Auto install and restart at maintenance time',
-          activeHoursStart: String(cr.payload.activeHoursStart || '08:00'),
-          activeHoursEnd: String(cr.payload.activeHoursEnd || '18:00'),
-          allowWindows11Upgrade: cr.payload.allowWindows11Upgrade !== false,
-          status: 'Active',
-          assignedDevices: grp?.deviceCount ?? 0,
-          complianceRate: grp?.compliancePercent ?? 100,
-          lastModified: new Date().toISOString(),
-          modifiedBy: actorEmail,
+          await repository.saveUpdateRing(targetRing, tx);
+          await repository.addPolicyVersion(
+            {
+              policyId: targetRing.id,
+              policyName: targetRing.name,
+              snapshot: { ...targetRing },
+              changedBy: targetRing.modifiedBy,
+              changeRequestId: cr.id,
+            },
+            tx
+          );
+        } else if (cr.changeType === 'Create Update Ring') {
+          const groups = await repository.listDeploymentGroups();
+          const grp = groups.find((g) => g.tier === cr.impact.targetGroup);
+          const createdRing: UpdateRingPolicy = {
+            id: deployResult.graphPolicyId || `ring-${crypto.randomBytes(4).toString('hex')}`,
+            name: cr.targetPolicyName,
+            description: String(cr.payload.description || 'Enterprise Windows Update ring'),
+            apiPlane: 'Intune WUfB Ring API',
+            deploymentGroup: cr.impact.targetGroup,
+            assignedGroupId:
+              typeof cr.payload.assignedGroupId === 'string' && cr.payload.assignedGroupId
+                ? cr.payload.assignedGroupId
+                : grp?.entraGroupId || 'aad-grp-002-production',
+            qualityUpdateDeferralDays: Number(cr.payload.qualityUpdateDeferralDays ?? 5),
+            featureUpdateDeferralDays: Number(cr.payload.featureUpdateDeferralDays ?? 0),
+            deadlineForQualityUpdatesDays: Number(cr.payload.deadlineForQualityUpdatesDays ?? 5),
+            deadlineForFeatureUpdatesDays: Number(cr.payload.deadlineForFeatureUpdatesDays ?? 14),
+            gracePeriodDays: Number(cr.payload.gracePeriodDays ?? 2),
+            autoRestartBehavior:
+              (cr.payload.autoRestartBehavior as UpdateRingPolicy['autoRestartBehavior']) ||
+              'Auto install and restart at maintenance time',
+            activeHoursStart: String(cr.payload.activeHoursStart || '08:00'),
+            activeHoursEnd: String(cr.payload.activeHoursEnd || '18:00'),
+            allowWindows11Upgrade: cr.payload.allowWindows11Upgrade !== false,
+            status: 'Active',
+            assignedDevices: grp?.deviceCount ?? 0,
+            complianceRate: grp?.compliancePercent ?? 100,
+            lastModified: new Date().toISOString(),
+            modifiedBy: actorEmail,
+          };
+          await repository.saveUpdateRing(createdRing, tx);
+          await repository.addPolicyVersion(
+            {
+              policyId: createdRing.id,
+              policyName: createdRing.name,
+              snapshot: { ...createdRing },
+              changedBy: actorEmail,
+              changeRequestId: cr.id,
+            },
+            tx
+          );
+        } else if (cr.changeType === 'Create Feature Policy') {
+          const groups = await repository.listDeploymentGroups();
+          const grp = groups.find((g) => g.tier === cr.impact.targetGroup);
+          await repository.saveFeaturePolicy(
+            {
+              id: deployResult.graphPolicyId || `feat-${crypto.randomBytes(4).toString('hex')}`,
+              name: cr.targetPolicyName,
+              description: String(cr.payload.description || ''),
+              apiPlane: 'WUfB Deployment Service (Graph)',
+              targetVersion: String(cr.payload.targetVersion || 'Windows 11, version 24H2'),
+              rolloutMode: (cr.payload.rolloutMode as FeatureUpdatePolicy['rolloutMode']) || 'Gradual Rollout',
+              offerStartDate: String(cr.payload.offerStartDate || new Date().toISOString().slice(0, 10)),
+              assignedGroupId: grp?.entraGroupId || 'aad-grp-002-production',
+              deploymentGroup: cr.impact.targetGroup,
+              status: 'Active',
+              succeededCount: 0,
+              inProgressCount: grp?.deviceCount ?? 0,
+              failedCount: 0,
+              lastModified: new Date().toISOString(),
+            },
+            tx
+          );
+        } else if (cr.changeType === 'Create Quality Policy') {
+          const groups = await repository.listDeploymentGroups();
+          const grp = groups.find((g) => g.tier === cr.impact.targetGroup);
+          await repository.saveQualityPolicy(
+            {
+              id: deployResult.graphPolicyId || `qual-${crypto.randomBytes(4).toString('hex')}`,
+              name: cr.targetPolicyName,
+              description: String(cr.payload.description || ''),
+              apiPlane: cr.payload.expediteEnabled ? 'WUfB Deployment Service (Graph)' : 'Intune WUfB Ring API',
+              releaseId: String(cr.payload.releaseId || '2026.12 B'),
+              kbArticle: String(cr.payload.kbArticle || 'KB5053598'),
+              expediteEnabled: Boolean(cr.payload.expediteEnabled),
+              daysUntilForcedReboot: Number(cr.payload.daysUntilForcedReboot ?? 2),
+              assignedGroupId: grp?.entraGroupId || 'aad-grp-001-pilot',
+              deploymentGroup: cr.impact.targetGroup,
+              status: 'Active',
+              installedCount: 0,
+              pendingCount: grp?.deviceCount ?? 0,
+              failedCount: 0,
+              lastModified: new Date().toISOString(),
+            },
+            tx
+          );
+        } else if (cr.changeType === 'Reassign Deployment Group') {
+          const deviceId = String(cr.payload.deviceId || '');
+          const targetGroupId = String(cr.payload.targetGroupId || '');
+          if (deviceId && targetGroupId) {
+            await repository.reassignDeviceGroup(deviceId, targetGroupId, tx);
+          }
+        }
+
+        cr.status = 'Deployed';
+        cr.deployedByEmail = actorEmail;
+        cr.deployedAt = new Date().toISOString();
+        cr.idempotencyKey = idempotencyKey;
+
+        await repository.updateChangeRequest(cr, undefined, tx);
+        await repository.recordPolicyDeployment(
+          {
+            changeRequestId: cr.id,
+            policyId: deployResult.graphPolicyId || cr.targetPolicyId || cr.id,
+            apiPlane: cr.impact.apiPlane,
+            outcome: deployResult.outcome,
+            details: deployResult.details,
+            executedBy: actorEmail,
+          },
+          tx
+        );
+
+        return {
+          result: cr,
+          audit: {
+            entry: buildAuditEntry(req, {
+              action: 'Deployed Approved Policy Change',
+              targetType: 'Update Ring',
+              targetName: `${cr.id}: ${cr.targetPolicyName}`,
+              result: 'Success',
+              details: `Applied approved configuration to ${cr.impact.affectedDevicesCount} endpoints (${cr.impact.targetGroup}).`,
+            }),
+            correlationId: req.correlationId,
+          },
         };
-        await repository.saveUpdateRing(createdRing);
-        await repository.addPolicyVersion({
-          policyId: createdRing.id,
-          policyName: createdRing.name,
-          snapshot: { ...createdRing },
-          changedBy: actorEmail,
-          changeRequestId: cr.id,
-        });
-      } else if (cr.changeType === 'Create Feature Policy') {
-        const groups = await repository.listDeploymentGroups();
-        const grp = groups.find((g) => g.tier === cr.impact.targetGroup);
-        await repository.saveFeaturePolicy({
-          id: deployResult.graphPolicyId || `feat-${crypto.randomBytes(4).toString('hex')}`,
-          name: cr.targetPolicyName,
-          description: String(cr.payload.description || ''),
-          apiPlane: 'WUfB Deployment Service (Graph)',
-          targetVersion: String(cr.payload.targetVersion || 'Windows 11, version 24H2'),
-          rolloutMode: (cr.payload.rolloutMode as FeatureUpdatePolicy['rolloutMode']) || 'Gradual Rollout',
-          offerStartDate: String(cr.payload.offerStartDate || new Date().toISOString().slice(0, 10)),
-          assignedGroupId: grp?.entraGroupId || 'aad-grp-002-production',
-          deploymentGroup: cr.impact.targetGroup,
-          status: 'Active',
-          succeededCount: 0,
-          inProgressCount: grp?.deviceCount ?? 0,
-          failedCount: 0,
-          lastModified: new Date().toISOString(),
-        });
-      } else if (cr.changeType === 'Create Quality Policy') {
-        const groups = await repository.listDeploymentGroups();
-        const grp = groups.find((g) => g.tier === cr.impact.targetGroup);
-        await repository.saveQualityPolicy({
-          id: deployResult.graphPolicyId || `qual-${crypto.randomBytes(4).toString('hex')}`,
-          name: cr.targetPolicyName,
-          description: String(cr.payload.description || ''),
-          apiPlane: cr.payload.expediteEnabled ? 'WUfB Deployment Service (Graph)' : 'Intune WUfB Ring API',
-          releaseId: String(cr.payload.releaseId || '2026.12 B'),
-          kbArticle: String(cr.payload.kbArticle || 'KB5053598'),
-          expediteEnabled: Boolean(cr.payload.expediteEnabled),
-          daysUntilForcedReboot: Number(cr.payload.daysUntilForcedReboot ?? 2),
-          assignedGroupId: grp?.entraGroupId || 'aad-grp-001-pilot',
-          deploymentGroup: cr.impact.targetGroup,
-          status: 'Active',
-          installedCount: 0,
-          pendingCount: grp?.deviceCount ?? 0,
-          failedCount: 0,
-          lastModified: new Date().toISOString(),
-        });
-      } else if (cr.changeType === 'Reassign Deployment Group') {
-        const deviceId = String(cr.payload.deviceId || '');
-        const targetGroupId = String(cr.payload.targetGroupId || '');
-        if (deviceId && targetGroupId) {
-          await repository.reassignDeviceGroup(deviceId, targetGroupId);
-        }
-      }
-
-      cr.status = 'Deployed';
-      cr.deployedByEmail = actorEmail;
-      cr.deployedAt = new Date().toISOString();
-      cr.idempotencyKey = idempotencyKey;
-
-      await repository.updateChangeRequest(cr);
-      await appendAuditLog(req, {
-        action: 'Deployed Approved Policy Change',
-        targetType: 'Update Ring',
-        targetName: `${cr.id}: ${cr.targetPolicyName}`,
-        result: 'Success',
-        details: `Applied approved configuration to ${cr.impact.affectedDevicesCount} endpoints (${cr.impact.targetGroup}).`,
       });
       await dispatchOperationalAlert({
         alertId: cr.id,
@@ -1558,42 +1694,65 @@ apiRouter.post(
         return;
       }
 
-      if (targetRing && cr.previousSnapshot) {
-        if (typeof cr.previousSnapshot.featureUpdateDeferralDays === 'number') {
-          targetRing.featureUpdateDeferralDays = cr.previousSnapshot.featureUpdateDeferralDays;
-        }
-        if (typeof cr.previousSnapshot.qualityUpdateDeferralDays === 'number') {
-          targetRing.qualityUpdateDeferralDays = cr.previousSnapshot.qualityUpdateDeferralDays;
-        }
-        if (cr.previousSnapshot.status === 'Active' || cr.previousSnapshot.status === 'Paused') {
-          targetRing.status = cr.previousSnapshot.status;
-        }
-        targetRing.lastModified = new Date().toISOString();
-        targetRing.modifiedBy = actorEmail;
+      await repository.withAuditTransaction(async (tx) => {
+        if (targetRing && cr.previousSnapshot) {
+          if (typeof cr.previousSnapshot.featureUpdateDeferralDays === 'number') {
+            targetRing.featureUpdateDeferralDays = cr.previousSnapshot.featureUpdateDeferralDays;
+          }
+          if (typeof cr.previousSnapshot.qualityUpdateDeferralDays === 'number') {
+            targetRing.qualityUpdateDeferralDays = cr.previousSnapshot.qualityUpdateDeferralDays;
+          }
+          if (cr.previousSnapshot.status === 'Active' || cr.previousSnapshot.status === 'Paused') {
+            targetRing.status = cr.previousSnapshot.status;
+          }
+          targetRing.lastModified = new Date().toISOString();
+          targetRing.modifiedBy = actorEmail;
 
-        await repository.saveUpdateRing(targetRing);
-        await repository.addPolicyVersion({
-          policyId: targetRing.id,
-          policyName: targetRing.name,
-          snapshot: { ...targetRing },
-          changedBy: targetRing.modifiedBy,
-          changeRequestId: `${cr.id}-rollback`,
-        });
-      }
+          await repository.saveUpdateRing(targetRing, tx);
+          await repository.addPolicyVersion(
+            {
+              policyId: targetRing.id,
+              policyName: targetRing.name,
+              snapshot: { ...targetRing },
+              changedBy: targetRing.modifiedBy,
+              changeRequestId: `${cr.id}-rollback`,
+            },
+            tx
+          );
+        }
 
-      cr.status = 'Rolled Back';
-      cr.rollbackIdempotencyKey = idempotencyKey;
-      cr.rolledBackAt = new Date().toISOString();
-      cr.rollbackNotes =
-        'Intune policy configuration reverted to pre-change snapshot. Note: OS-level updates already installed on endpoints require separate WUfB uninstall/recovery remediation.';
+        cr.status = 'Rolled Back';
+        cr.rollbackIdempotencyKey = idempotencyKey;
+        cr.rolledBackAt = new Date().toISOString();
+        cr.rollbackNotes =
+          'Intune policy configuration reverted to pre-change snapshot. Note: OS-level updates already installed on endpoints require separate WUfB uninstall/recovery remediation.';
 
-      await repository.updateChangeRequest(cr);
-      await appendAuditLog(req, {
-        action: 'Rolled Back Policy Configuration',
-        targetType: 'Update Ring',
-        targetName: `${cr.id}: ${cr.targetPolicyName}`,
-        result: 'Success',
-        details: cr.rollbackNotes,
+        await repository.updateChangeRequest(cr, undefined, tx);
+        await repository.recordPolicyDeployment(
+          {
+            changeRequestId: cr.id,
+            policyId: cr.targetPolicyId || cr.id,
+            apiPlane: cr.impact.apiPlane,
+            outcome: 'Rolled Back',
+            details: cr.rollbackNotes,
+            executedBy: actorEmail,
+          },
+          tx
+        );
+
+        return {
+          result: cr,
+          audit: {
+            entry: buildAuditEntry(req, {
+              action: 'Rolled Back Policy Configuration',
+              targetType: 'Update Ring',
+              targetName: `${cr.id}: ${cr.targetPolicyName}`,
+              result: 'Success',
+              details: cr.rollbackNotes,
+            }),
+            correlationId: req.correlationId,
+          },
+        };
       });
 
       res.json({
@@ -1657,19 +1816,27 @@ apiRouter.patch(
     }
 
     const previousGroup = device.deploymentGroup;
-    const updated = await repository.reassignDeviceGroup(device.id, targetGroup.id);
+    const updated = await repository.withAuditTransaction(async (tx) => {
+      const reassigned = await repository.reassignDeviceGroup(device.id, targetGroup.id, tx);
+      if (!reassigned) return { result: null };
+      return {
+        result: reassigned,
+        audit: {
+          entry: buildAuditEntry(req, {
+            action: 'Reassigned Device to Deployment Group',
+            targetType: 'Deployment Group',
+            targetName: `${device.deviceName} -> ${targetGroup.name}`,
+            result: 'Success',
+            details: `Moved ${device.deviceName} from ${previousGroup} to ${targetGroup.tier} (${targetGroup.entraGroupId}).`,
+          }),
+          correlationId: req.correlationId,
+        },
+      };
+    });
     if (!updated) {
       res.status(404).json({ error: 'Unable to update device assignment.' });
       return;
     }
-
-    await appendAuditLog(req, {
-      action: 'Reassigned Device to Deployment Group',
-      targetType: 'Deployment Group',
-      targetName: `${device.deviceName} -> ${targetGroup.name}`,
-      result: 'Success',
-      details: `Moved ${device.deviceName} from ${previousGroup} to ${targetGroup.tier} (${targetGroup.entraGroupId}).`,
-    });
 
     res.json({ device: updated.device, groups: updated.groups, meta: await buildMeta() });
   }
@@ -1928,19 +2095,27 @@ apiRouter.patch(
     const parsed = parseBody(acknowledgeNotificationSchema, req, res);
     if (!parsed) return;
 
-    const alert = await repository.acknowledgeNotification(String(req.params.id), parsed.acknowledged);
+    const alert = await repository.withAuditTransaction(async (tx) => {
+      const ack = await repository.acknowledgeNotification(String(req.params.id), parsed.acknowledged, tx);
+      if (!ack) return { result: null };
+      return {
+        result: ack,
+        audit: {
+          entry: buildAuditEntry(req, {
+            action: parsed.acknowledged ? 'Acknowledged Operational Alert' : 'Reopened Operational Alert',
+            targetType: 'System Setting',
+            targetName: ack.title,
+            result: 'Success',
+            details: `Alert ${ack.id} state set to acknowledged=${ack.acknowledged}.`,
+          }),
+          correlationId: req.correlationId,
+        },
+      };
+    });
     if (!alert) {
       res.status(404).json({ error: 'Notification not found.' });
       return;
     }
-
-    await appendAuditLog(req, {
-      action: parsed.acknowledged ? 'Acknowledged Operational Alert' : 'Reopened Operational Alert',
-      targetType: 'System Setting',
-      targetName: alert.title,
-      result: 'Success',
-      details: `Alert ${alert.id} state set to acknowledged=${alert.acknowledged}.`,
-    });
 
     res.json({ notification: alert, meta: await buildMeta() });
   }
@@ -1997,20 +2172,76 @@ apiRouter.patch(
     }
 
     const oldRole = existing.role;
-    const updated = await repository.updateRbacMemberRole(existing.id, parsed.role);
+    const updated = await repository.withAuditTransaction(async (tx) => {
+      const member = await repository.updateRbacMemberRole(existing.id, parsed.role, tx);
+      if (!member) return { result: null };
+      return {
+        result: member,
+        audit: {
+          entry: buildAuditEntry(req, {
+            action: 'Updated RBAC Role Assignment',
+            targetType: 'RBAC',
+            targetName: member.email,
+            result: 'Success',
+            details: `Changed role from ${oldRole} to ${parsed.role}.`,
+          }),
+          correlationId: req.correlationId,
+        },
+      };
+    });
     if (!updated) {
       res.status(404).json({ error: 'RBAC user record not found.' });
       return;
     }
 
-    await appendAuditLog(req, {
-      action: 'Updated RBAC Role Assignment',
-      targetType: 'RBAC',
-      targetName: updated.email,
-      result: 'Success',
-      details: `Changed role from ${oldRole} to ${parsed.role}.`,
-    });
-
     res.json({ member: updated, meta: await buildMeta() });
+  }
+);
+
+/* ===========================
+   R2 DATA GOVERNANCE & RETENTION ADMINISTRATION
+   =========================== */
+
+apiRouter.get(
+  '/admin/data-governance',
+  requireAuth,
+  requireRole(['Global Update Administrator', 'Intune Policy Operator', 'Compliance Auditor']),
+  async (_req: AuthenticatedRequest, res: Response) => {
+    const [migrationStatus, auditStats, retentionRuns, meta] = await Promise.all([
+      getMigrationStatus(),
+      repository.getAuditGovernanceStats(),
+      repository.listRetentionRuns(20),
+      buildMeta(),
+    ]);
+
+    res.json({
+      migrations: migrationStatus,
+      auditStats,
+      retentionRuns,
+      retentionPolicy: {
+        auditHotDays: Math.max(30, Number(process.env.AUDIT_LOG_RETENTION_DAYS || 365)),
+        auditArchiveDays: Math.max(365, Number(process.env.AUDIT_ARCHIVE_DAYS || 2555)),
+        systemEventRetentionDays: Math.max(7, Number(process.env.SYSTEM_EVENT_RETENTION_DAYS || 90)),
+        backupEncryptionConfigured: Boolean((process.env.BACKUP_ENCRYPTION_KEY || '').trim()),
+      },
+      meta,
+    });
+  }
+);
+
+apiRouter.post(
+  '/admin/retention/run',
+  requireAuth,
+  requireRole(['Global Update Administrator']),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const report = await runDataRetentionMaintenance();
+    await appendAuditLog(req, {
+      action: 'Executed Data Retention & Archive Maintenance',
+      targetType: 'System Setting',
+      targetName: 'PostgreSQL Governance',
+      result: 'Success',
+      details: `Archived ${report.auditLogsArchived} hot audit rows, exported ${report.archiveLogsExportedAndPurged} expired archive rows, removed ${report.sessionsDeleted} sessions and ${report.distributedLocksDeleted} expired locks.`,
+    });
+    res.json({ report, meta: await buildMeta() });
   }
 );
