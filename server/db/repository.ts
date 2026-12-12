@@ -1,4 +1,6 @@
 import crypto from 'crypto';
+import type { Pool } from 'pg';
+import { isLiveGraphModeRequested, isProductionEnvironment } from '../config/envValidation.ts';
 import {
   computeDeviceDistributionMetrics,
   detectConflictsOnPolicies,
@@ -26,10 +28,59 @@ import type {
 } from '../types.ts';
 import { getPool } from './pool.ts';
 
+export class DatabaseUnavailableError extends Error {
+  readonly code = 'DATABASE_UNAVAILABLE';
+  constructor(message: string) {
+    super(message);
+    this.name = 'DatabaseUnavailableError';
+  }
+}
+
+function getActivePoolOrThrowInProd(): Pool | null {
+  const pool = getPool();
+  if (!pool && isProductionEnvironment()) {
+    throw new DatabaseUnavailableError(
+      'PostgreSQL database is mandatory in production, but DATABASE_URL is not configured.'
+    );
+  }
+  return pool;
+}
+
+function rethrowIfStrict(context: string, err: unknown): void {
+  if (isProductionEnvironment() || isLiveGraphModeRequested()) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new DatabaseUnavailableError(`PostgreSQL operation failed (${context}): ${msg}`);
+  }
+}
+
+function isStrictNoMockData(): boolean {
+  return isProductionEnvironment() || isLiveGraphModeRequested();
+}
+
+const liveNoDbCache: {
+  devices: ManagedWindowsDevice[];
+  updateRings: UpdateRingPolicy[];
+  featurePolicies: FeatureUpdatePolicy[];
+  qualityPolicies: QualityUpdatePolicy[];
+  driverPolicies: DriverUpdatePolicy[];
+  deploymentGroups: DeploymentGroup[];
+  notifications: NotificationAlert[];
+  rbacMembers: RbacMember[];
+} = {
+  devices: [],
+  updateRings: [],
+  featurePolicies: [],
+  qualityPolicies: [],
+  driverPolicies: [],
+  deploymentGroups: [],
+  notifications: [],
+  rbacMembers: [],
+};
+
 /**
  * Unified System-of-Record Repository
- * Persists all enterprise entities to PostgreSQL via parameterized queries when DATABASE_URL is connected,
- * and falls back cleanly to isolated in-memory preview state when running Phase 1 demos without a database.
+ * Persists all enterprise entities to PostgreSQL via parameterized queries.
+ * Mock fallback is strictly restricted to non-production mock-demo mode.
  */
 
 const previewChangeRequests: PolicyChangeRequest[] = [
@@ -108,7 +159,7 @@ export const repository = {
 
   async saveOidcState(state: string, nonce: string, codeVerifier: string, ttlMs = 10 * 60 * 1000): Promise<void> {
     const expiresAt = new Date(Date.now() + ttlMs);
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         await pool.query(`DELETE FROM oidc_auth_states WHERE expires_at <= NOW()`);
@@ -119,8 +170,8 @@ export const repository = {
           [state, nonce, codeVerifier, expiresAt]
         );
         return;
-      } catch {
-        // Fallback to memory store if table absent
+      } catch (err) {
+        rethrowIfStrict('saveOidcState', err);
       }
     }
     const now = Date.now();
@@ -131,7 +182,7 @@ export const repository = {
   },
 
   async consumeOidcState(state: string): Promise<{ nonce: string; codeVerifier: string } | null> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         const res = await pool.query<{ nonce: string; code_verifier: string }>(
@@ -144,8 +195,8 @@ export const repository = {
           return { nonce: res.rows[0].nonce, codeVerifier: res.rows[0].code_verifier };
         }
         return null;
-      } catch {
-        // Fallback below
+      } catch (err) {
+        rethrowIfStrict('consumeOidcState', err);
       }
     }
     const rec = previewOidcStates.get(state);
@@ -160,7 +211,7 @@ export const repository = {
      =========================== */
 
   async saveSession(sessionId: string, user: SessionUser, expiresAtMs: number): Promise<void> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         await pool.query(
@@ -170,15 +221,15 @@ export const repository = {
           [sessionId, user.id, JSON.stringify(user), new Date(expiresAtMs)]
         );
         return;
-      } catch {
-        // Fallback if schema hasn't been migrated yet
+      } catch (err) {
+        rethrowIfStrict('saveSession', err);
       }
     }
     previewSessions.set(sessionId, { user, issuedAt: Date.now(), expiresAt: expiresAtMs });
   },
 
   async getSession(sessionId: string): Promise<{ user: SessionUser; expiresAt: number } | null> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         const res = await pool.query<{ user_json: SessionUser; expires_at: Date }>(
@@ -193,8 +244,8 @@ export const repository = {
           };
         }
         return null;
-      } catch {
-        // Fallback to memory store
+      } catch (err) {
+        rethrowIfStrict('getSession', err);
       }
     }
     const rec = previewSessions.get(sessionId);
@@ -207,34 +258,34 @@ export const repository = {
   },
 
   async revokeSession(sessionId: string): Promise<void> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         await pool.query(`UPDATE user_sessions SET revoked_at = NOW() WHERE session_id = $1`, [sessionId]);
-      } catch {
-        // ignore if table absent
+      } catch (err) {
+        rethrowIfStrict('revokeSession', err);
       }
     }
     previewSessions.delete(sessionId);
   },
 
   async getClaimedAdminHash(): Promise<string | null> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         const res = await pool.query<{ password_hash: string }>(
           `SELECT password_hash FROM admin_credentials WHERE key = 'sandbox_admin'`
         );
         if (res.rows[0]?.password_hash) return res.rows[0].password_hash;
-      } catch {
-        // ignore
+      } catch (err) {
+        rethrowIfStrict('getClaimedAdminHash', err);
       }
     }
     return previewClaimedAdminHash;
   },
 
   async setClaimedAdminHash(passwordHash: string, claimedBy: string): Promise<boolean> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         const res = await pool.query(
@@ -244,8 +295,8 @@ export const repository = {
           [passwordHash, claimedBy]
         );
         return (res.rowCount ?? 0) > 0;
-      } catch {
-        // fallback below
+      } catch (err) {
+        rethrowIfStrict('setClaimedAdminHash', err);
       }
     }
     if (previewClaimedAdminHash) return false;
@@ -258,8 +309,10 @@ export const repository = {
      =========================== */
 
   async appendAuditLog(entry: AuditLogEntry, correlationId?: string): Promise<void> {
-    previewAppendOnlyAuditLogs.unshift(entry);
-    const pool = getPool();
+    if (!isStrictNoMockData()) {
+      previewAppendOnlyAuditLogs.unshift(entry);
+    }
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         await pool.query(
@@ -284,14 +337,15 @@ export const repository = {
             entry.dataSource,
           ]
         );
-      } catch {
-        // Already preserved in append-only fallback array
+        return;
+      } catch (err) {
+        rethrowIfStrict('appendAuditLog', err);
       }
     }
   },
 
   async listAuditLogs(search?: string, resultFilter?: string): Promise<AuditLogEntry[]> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         const conditions: string[] = [];
@@ -340,11 +394,12 @@ export const repository = {
           sourceIp: r.source_ip || '0.0.0.0',
           dataSource: r.data_source,
         }));
-      } catch {
-        // Fallback to in-memory append-only logs
+      } catch (err) {
+        rethrowIfStrict('listAuditLogs', err);
       }
     }
 
+    if (isStrictNoMockData()) return [];
     let logs = previewAppendOnlyAuditLogs;
     if (search) {
       const q = search.toLowerCase();
@@ -385,7 +440,7 @@ export const repository = {
      =========================== */
 
   async getSystemSettings(): Promise<SystemSettings> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         const res = await pool.query<{ settings_json: SystemSettings }>(
@@ -394,8 +449,18 @@ export const repository = {
         if (res.rows[0]?.settings_json) {
           return { ...mockStore.settings, ...res.rows[0].settings_json };
         }
-      } catch {
-        // fallback
+        if (isStrictNoMockData()) {
+          return {
+            readOnlyDemoMode: false,
+            requireChangeConfirmation: true,
+            staleDeviceThresholdDays: 90,
+            complianceSlaTargetPercent: 95,
+            alertOnFailureCountThreshold: 3,
+            autoDetectApiOverlap: true,
+          };
+        }
+      } catch (err) {
+        rethrowIfStrict('getSystemSettings', err);
       }
     }
     return mockStore.settings;
@@ -404,9 +469,11 @@ export const repository = {
   async updateSystemSettings(patch: Partial<SystemSettings>): Promise<SystemSettings> {
     const current = await this.getSystemSettings();
     const updated: SystemSettings = { ...current, ...patch };
-    mockStore.settings = updated;
+    if (!isStrictNoMockData()) {
+      mockStore.settings = updated;
+    }
 
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         await pool.query(
@@ -415,15 +482,15 @@ export const repository = {
            ON CONFLICT (key) DO UPDATE SET settings_json = EXCLUDED.settings_json, updated_at = NOW()`,
           [JSON.stringify(updated)]
         );
-      } catch {
-        // fallback
+      } catch (err) {
+        rethrowIfStrict('updateSystemSettings', err);
       }
     }
     return updated;
   },
 
   async listNotifications(): Promise<NotificationAlert[]> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         const res = await pool.query<{
@@ -453,15 +520,15 @@ export const repository = {
           recommendedAction: r.recommended_action,
           relatedModule: r.related_module,
         }));
-      } catch {
-        // fallback
+      } catch (err) {
+        rethrowIfStrict('listNotifications', err);
       }
     }
-    return mockStore.notifications;
+    return isStrictNoMockData() ? liveNoDbCache.notifications : mockStore.notifications;
   },
 
   async acknowledgeNotification(id: string, acknowledged: boolean): Promise<NotificationAlert | null> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         const res = await pool.query<{
@@ -496,10 +563,11 @@ export const repository = {
           };
         }
         return null;
-      } catch {
-        // fallback
+      } catch (err) {
+        rethrowIfStrict('acknowledgeNotification', err);
       }
     }
+    if (isStrictNoMockData()) return null;
     const alert = mockStore.notifications.find((n) => n.id === id);
     if (!alert) return null;
     alert.acknowledged = acknowledged;
@@ -511,7 +579,7 @@ export const repository = {
      =========================== */
 
   async listDevices(): Promise<ManagedWindowsDevice[]> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         const devRes = await pool.query<{
@@ -604,11 +672,11 @@ export const repository = {
           windows11Eligible: r.windows11_eligible,
           updateHistory: histByDevice.get(r.id) ?? [],
         }));
-      } catch {
-        // fallback
+      } catch (err) {
+        rethrowIfStrict('listDevices', err);
       }
     }
-    return mockStore.devices;
+    return isStrictNoMockData() ? liveNoDbCache.devices : mockStore.devices;
   },
 
   async getDeviceById(id: string): Promise<ManagedWindowsDevice | undefined> {
@@ -618,8 +686,8 @@ export const repository = {
 
   async listDeploymentGroups(): Promise<DeploymentGroup[]> {
     const devices = await this.listDevices();
-    const pool = getPool();
-    let groups = mockStore.deploymentGroups;
+    const pool = getActivePoolOrThrowInProd();
+    let groups = isStrictNoMockData() ? liveNoDbCache.deploymentGroups : mockStore.deploymentGroups;
     if (pool) {
       try {
         const res = await pool.query<{
@@ -652,8 +720,8 @@ export const repository = {
           maintenanceWindow: r.maintenance_window,
           ownerEmail: r.owner_email,
         }));
-      } catch {
-        // fallback
+      } catch (err) {
+        rethrowIfStrict('listDeploymentGroups', err);
       }
     }
     return computeDeviceDistributionMetrics(groups, devices);
@@ -670,7 +738,7 @@ export const repository = {
     device.deploymentGroup = targetGroup.tier;
     device.ringName = targetGroup.ringName;
 
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         await pool.query(
@@ -679,10 +747,10 @@ export const repository = {
            WHERE id = $1`,
           [device.id, targetGroup.id, targetGroup.tier, targetGroup.ringName]
         );
-      } catch {
-        // ignore fallback
+      } catch (err) {
+        rethrowIfStrict('reassignDeviceGroup', err);
       }
-    } else {
+    } else if (!isStrictNoMockData()) {
       const memDev = mockStore.devices.find((d) => d.id === deviceId);
       if (memDev) {
         memDev.deploymentGroupId = targetGroup.id;
@@ -701,8 +769,8 @@ export const repository = {
 
   async listUpdateRings(): Promise<UpdateRingPolicy[]> {
     const groups = await this.listDeploymentGroups();
-    const pool = getPool();
-    let rings = mockStore.updateRings;
+    const pool = getActivePoolOrThrowInProd();
+    let rings = isStrictNoMockData() ? liveNoDbCache.updateRings : mockStore.updateRings;
     if (pool) {
       try {
         const res = await pool.query<{
@@ -753,8 +821,8 @@ export const repository = {
           lastModified: safeIso(r.updated_at),
           modifiedBy: r.modified_by,
         }));
-      } catch {
-        // fallback
+      } catch (err) {
+        rethrowIfStrict('listUpdateRings', err);
       }
     }
 
@@ -765,7 +833,7 @@ export const repository = {
   },
 
   async saveUpdateRing(ring: UpdateRingPolicy): Promise<UpdateRingPolicy> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         await pool.query(
@@ -815,21 +883,22 @@ export const repository = {
           ]
         );
         return ring;
-      } catch {
-        // fallback below
+      } catch (err) {
+        rethrowIfStrict('saveUpdateRing', err);
       }
     }
-    const idx = mockStore.updateRings.findIndex((r) => r.id === ring.id);
+    const targetList = isStrictNoMockData() ? liveNoDbCache.updateRings : mockStore.updateRings;
+    const idx = targetList.findIndex((r) => r.id === ring.id);
     if (idx >= 0) {
-      mockStore.updateRings[idx] = ring;
+      targetList[idx] = ring;
     } else {
-      mockStore.updateRings.unshift(ring);
+      targetList.unshift(ring);
     }
     return ring;
   },
 
   async listFeaturePolicies(): Promise<FeatureUpdatePolicy[]> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         const res = await pool.query<{
@@ -873,15 +942,15 @@ export const repository = {
           failedCount: r.failed_count,
           lastModified: safeIso(r.updated_at),
         }));
-      } catch {
-        // fallback
+      } catch (err) {
+        rethrowIfStrict('listFeaturePolicies', err);
       }
     }
-    return mockStore.featurePolicies;
+    return isStrictNoMockData() ? liveNoDbCache.featurePolicies : mockStore.featurePolicies;
   },
 
   async saveFeaturePolicy(fp: FeatureUpdatePolicy): Promise<FeatureUpdatePolicy> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         await pool.query(
@@ -917,18 +986,19 @@ export const repository = {
           ]
         );
         return fp;
-      } catch {
-        // fallback
+      } catch (err) {
+        rethrowIfStrict('saveFeaturePolicy', err);
       }
     }
-    const idx = mockStore.featurePolicies.findIndex((p) => p.id === fp.id);
-    if (idx >= 0) mockStore.featurePolicies[idx] = fp;
-    else mockStore.featurePolicies.unshift(fp);
+    const targetList = isStrictNoMockData() ? liveNoDbCache.featurePolicies : mockStore.featurePolicies;
+    const idx = targetList.findIndex((p) => p.id === fp.id);
+    if (idx >= 0) targetList[idx] = fp;
+    else targetList.unshift(fp);
     return fp;
   },
 
   async listQualityPolicies(): Promise<QualityUpdatePolicy[]> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         const res = await pool.query<{
@@ -970,15 +1040,15 @@ export const repository = {
           failedCount: r.failed_count,
           lastModified: safeIso(r.updated_at),
         }));
-      } catch {
-        // fallback
+      } catch (err) {
+        rethrowIfStrict('listQualityPolicies', err);
       }
     }
-    return mockStore.qualityPolicies;
+    return isStrictNoMockData() ? liveNoDbCache.qualityPolicies : mockStore.qualityPolicies;
   },
 
   async saveQualityPolicy(qp: QualityUpdatePolicy): Promise<QualityUpdatePolicy> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         await pool.query(
@@ -1011,18 +1081,19 @@ export const repository = {
           ]
         );
         return qp;
-      } catch {
-        // fallback
+      } catch (err) {
+        rethrowIfStrict('saveQualityPolicy', err);
       }
     }
-    const idx = mockStore.qualityPolicies.findIndex((p) => p.id === qp.id);
-    if (idx >= 0) mockStore.qualityPolicies[idx] = qp;
-    else mockStore.qualityPolicies.unshift(qp);
+    const targetList = isStrictNoMockData() ? liveNoDbCache.qualityPolicies : mockStore.qualityPolicies;
+    const idx = targetList.findIndex((p) => p.id === qp.id);
+    if (idx >= 0) targetList[idx] = qp;
+    else targetList.unshift(qp);
     return qp;
   },
 
   async listDriverPolicies(): Promise<DriverUpdatePolicy[]> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         const res = await pool.query<{
@@ -1057,15 +1128,15 @@ export const repository = {
           status: r.status,
           lastModified: safeIso(r.updated_at),
         }));
-      } catch {
-        // fallback
+      } catch (err) {
+        rethrowIfStrict('listDriverPolicies', err);
       }
     }
-    return mockStore.driverPolicies;
+    return isStrictNoMockData() ? liveNoDbCache.driverPolicies : mockStore.driverPolicies;
   },
 
   async saveDriverPolicy(dp: DriverUpdatePolicy): Promise<DriverUpdatePolicy> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         await pool.query(
@@ -1094,13 +1165,14 @@ export const repository = {
           ]
         );
         return dp;
-      } catch {
-        // fallback
+      } catch (err) {
+        rethrowIfStrict('saveDriverPolicy', err);
       }
     }
-    const idx = mockStore.driverPolicies.findIndex((p) => p.id === dp.id);
-    if (idx >= 0) mockStore.driverPolicies[idx] = dp;
-    else mockStore.driverPolicies.unshift(dp);
+    const targetList = isStrictNoMockData() ? liveNoDbCache.driverPolicies : mockStore.driverPolicies;
+    const idx = targetList.findIndex((p) => p.id === dp.id);
+    if (idx >= 0) targetList[idx] = dp;
+    else targetList.unshift(dp);
     return dp;
   },
 
@@ -1126,7 +1198,7 @@ export const repository = {
     driverPolicies?: DriverUpdatePolicy[];
     deploymentGroups?: DeploymentGroup[];
   }): Promise<void> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       const client = await pool.connect();
       try {
@@ -1260,27 +1332,28 @@ export const repository = {
       } catch (err) {
         await client.query('ROLLBACK').catch(() => undefined);
         console.error('[Sync DB Persist Error]', err instanceof Error ? err.message : err);
+        rethrowIfStrict('applySyncedGraphSnapshot', err);
       } finally {
         client.release();
       }
     }
 
-    // In-memory store replacement when running without Postgres in live Graph mode
+    const target = isStrictNoMockData() ? liveNoDbCache : mockStore;
     if (payload.deploymentGroups && payload.deploymentGroups.length > 0) {
-      mockStore.deploymentGroups = payload.deploymentGroups;
+      target.deploymentGroups = payload.deploymentGroups;
     }
-    mockStore.devices = payload.devices;
+    target.devices = payload.devices;
     if (payload.updateRings.length > 0) {
-      mockStore.updateRings = payload.updateRings;
+      target.updateRings = payload.updateRings;
     }
     if (payload.featurePolicies) {
-      mockStore.featurePolicies = payload.featurePolicies;
+      target.featurePolicies = payload.featurePolicies;
     }
     if (payload.qualityPolicies) {
-      mockStore.qualityPolicies = payload.qualityPolicies;
+      target.qualityPolicies = payload.qualityPolicies;
     }
     if (payload.driverPolicies) {
-      mockStore.driverPolicies = payload.driverPolicies;
+      target.driverPolicies = payload.driverPolicies;
     }
   },
 
@@ -1289,7 +1362,7 @@ export const repository = {
      =========================== */
 
   async listChangeRequests(): Promise<PolicyChangeRequest[]> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         const res = await pool.query<{
@@ -1302,9 +1375,11 @@ export const repository = {
           previous_snapshot: Record<string, unknown> | null;
           impact_json: PolicyChangeRequest['impact'];
           status: PolicyChangeRequest['status'];
+          requested_by_id: string | null;
           requested_by_email: string;
           requested_by_name: string;
           requested_at: Date;
+          approved_by_id: string | null;
           approved_by_email: string | null;
           approved_by_name: string | null;
           approved_at: Date | null;
@@ -1312,13 +1387,14 @@ export const repository = {
           deployed_by_email: string | null;
           deployed_at: Date | null;
           idempotency_key: string | null;
+          rollback_idempotency_key: string | null;
           rollback_notes: string | null;
           rolled_back_at: Date | null;
         }>(
           `SELECT id, title, change_type, target_policy_id, target_policy_name, payload_json,
-                  previous_snapshot, impact_json, status, requested_by_email, requested_by_name,
-                  requested_at, approved_by_email, approved_by_name, approved_at, approval_notes,
-                  deployed_by_email, deployed_at, idempotency_key, rollback_notes, rolled_back_at
+                  previous_snapshot, impact_json, status, requested_by_id, requested_by_email, requested_by_name,
+                  requested_at, approved_by_id, approved_by_email, approved_by_name, approved_at, approval_notes,
+                  deployed_by_email, deployed_at, idempotency_key, rollback_idempotency_key, rollback_notes, rolled_back_at
            FROM change_requests ORDER BY requested_at DESC LIMIT 200`
         );
         return res.rows.map((r) => ({
@@ -1331,9 +1407,11 @@ export const repository = {
           previousSnapshot: r.previous_snapshot ?? undefined,
           impact: r.impact_json,
           status: r.status,
+          requestedById: r.requested_by_id ?? undefined,
           requestedByEmail: r.requested_by_email,
           requestedByName: r.requested_by_name,
           requestedAt: safeIso(r.requested_at),
+          approvedById: r.approved_by_id ?? undefined,
           approvedByEmail: r.approved_by_email ?? undefined,
           approvedByName: r.approved_by_name ?? undefined,
           approvedAt: r.approved_at ? safeIso(r.approved_at) : undefined,
@@ -1341,43 +1419,36 @@ export const repository = {
           deployedByEmail: r.deployed_by_email ?? undefined,
           deployedAt: r.deployed_at ? safeIso(r.deployed_at) : undefined,
           idempotencyKey: r.idempotency_key ?? undefined,
+          rollbackIdempotencyKey: r.rollback_idempotency_key ?? undefined,
           rollbackNotes: r.rollback_notes ?? undefined,
           rolledBackAt: r.rolled_back_at ? safeIso(r.rolled_back_at) : undefined,
         }));
-      } catch {
-        // fallback
+      } catch (err) {
+        rethrowIfStrict('listChangeRequests', err);
       }
     }
-    return previewChangeRequests;
+    return isStrictNoMockData() ? previewChangeRequests.filter((cr) => cr.id !== 'cr-1001') : previewChangeRequests;
   },
 
   async getChangeRequest(id: string): Promise<PolicyChangeRequest | undefined> {
-    const pool = getPool();
-    if (pool) {
-      try {
-        const list = await this.listChangeRequests();
-        return list.find((cr) => cr.id === id);
-      } catch {
-        // fallback
-      }
-    }
-    return previewChangeRequests.find((cr) => cr.id === id);
+    const list = await this.listChangeRequests();
+    return list.find((cr) => cr.id === id);
   },
 
   async findChangeRequestByIdempotency(key: string): Promise<PolicyChangeRequest | undefined> {
     const list = await this.listChangeRequests();
-    return list.find((cr) => cr.idempotencyKey === key);
+    return list.find((cr) => cr.idempotencyKey === key || cr.rollbackIdempotencyKey === key);
   },
 
   async addChangeRequest(cr: PolicyChangeRequest): Promise<void> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         await pool.query(
           `INSERT INTO change_requests (
              id, title, change_type, target_policy_id, target_policy_name, payload_json,
-             previous_snapshot, impact_json, status, requested_by_email, requested_by_name, requested_at
-           ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8::jsonb,$9,$10,$11,$12)`,
+             previous_snapshot, impact_json, status, requested_by_id, requested_by_email, requested_by_name, requested_at
+           ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8::jsonb,$9,$10,$11,$12,$13)`,
           [
             cr.id,
             cr.title,
@@ -1388,14 +1459,15 @@ export const repository = {
             cr.previousSnapshot ? JSON.stringify(cr.previousSnapshot) : null,
             JSON.stringify(cr.impact),
             cr.status,
+            cr.requestedById ?? null,
             cr.requestedByEmail,
             cr.requestedByName,
             new Date(cr.requestedAt),
           ]
         );
         return;
-      } catch {
-        // fallback
+      } catch (err) {
+        rethrowIfStrict('addChangeRequest', err);
       }
     }
     previewChangeRequests.unshift(cr);
@@ -1405,7 +1477,7 @@ export const repository = {
     cr: PolicyChangeRequest,
     approvalDecision?: { approverEmail: string; approverName: string; decision: 'Approved' | 'Rejected'; notes?: string }
   ): Promise<void> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       const client = await pool.connect();
       try {
@@ -1414,20 +1486,23 @@ export const repository = {
           `UPDATE change_requests
            SET status = $2,
                previous_snapshot = COALESCE($3::jsonb, previous_snapshot),
-               approved_by_email = $4,
-               approved_by_name = $5,
-               approved_at = $6,
-               approval_notes = $7,
-               deployed_by_email = $8,
-               deployed_at = $9,
-               idempotency_key = $10,
-               rollback_notes = $11,
-               rolled_back_at = $12
+               approved_by_id = $4,
+               approved_by_email = $5,
+               approved_by_name = $6,
+               approved_at = $7,
+               approval_notes = $8,
+               deployed_by_email = $9,
+               deployed_at = $10,
+               idempotency_key = $11,
+               rollback_idempotency_key = $12,
+               rollback_notes = $13,
+               rolled_back_at = $14
            WHERE id = $1`,
           [
             cr.id,
             cr.status,
             cr.previousSnapshot ? JSON.stringify(cr.previousSnapshot) : null,
+            cr.approvedById ?? null,
             cr.approvedByEmail ?? null,
             cr.approvedByName ?? null,
             cr.approvedAt ? new Date(cr.approvedAt) : null,
@@ -1435,6 +1510,7 @@ export const repository = {
             cr.deployedByEmail ?? null,
             cr.deployedAt ? new Date(cr.deployedAt) : null,
             cr.idempotencyKey ?? null,
+            cr.rollbackIdempotencyKey ?? null,
             cr.rollbackNotes ?? null,
             cr.rolledBackAt ? new Date(cr.rolledBackAt) : null,
           ]
@@ -1454,8 +1530,9 @@ export const repository = {
         }
         await client.query('COMMIT');
         return;
-      } catch {
+      } catch (err) {
         await client.query('ROLLBACK').catch(() => undefined);
+        rethrowIfStrict('updateChangeRequest', err);
       } finally {
         client.release();
       }
@@ -1465,7 +1542,7 @@ export const repository = {
   },
 
   async listPolicyVersions(policyId?: string): Promise<PolicyVersionRecord[]> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         const res = await pool.query<{
@@ -1495,10 +1572,11 @@ export const repository = {
           changeRequestId: r.change_request_id ?? 'direct',
           createdAt: safeIso(r.created_at),
         }));
-      } catch {
-        // fallback
+      } catch (err) {
+        rethrowIfStrict('listPolicyVersions', err);
       }
     }
+    if (isStrictNoMockData()) return [];
     if (!policyId) return previewPolicyVersions;
     return previewPolicyVersions.filter((v) => v.policyId === policyId);
   },
@@ -1513,7 +1591,7 @@ export const repository = {
       ...record,
     };
 
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         await pool.query(
@@ -1531,8 +1609,8 @@ export const repository = {
           ]
         );
         return fullRecord;
-      } catch {
-        // fallback
+      } catch (err) {
+        rethrowIfStrict('addPolicyVersion', err);
       }
     }
     previewPolicyVersions.unshift(fullRecord);
@@ -1547,7 +1625,7 @@ export const repository = {
     details: string;
     executedBy: string;
   }): Promise<void> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (!pool) return;
     try {
       await pool.query(
@@ -1555,8 +1633,8 @@ export const repository = {
          VALUES ($1,$2,$3,$4,$5,$6)`,
         [params.changeRequestId ?? null, params.policyId, params.apiPlane, params.outcome, params.details, params.executedBy]
       );
-    } catch {
-      // ignore if DB unavailable
+    } catch (err) {
+      rethrowIfStrict('recordPolicyDeployment', err);
     }
   },
 
@@ -1565,7 +1643,7 @@ export const repository = {
      =========================== */
 
   async listSyncJobs(): Promise<GraphSyncJob[]> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         const res = await pool.query<{
@@ -1593,18 +1671,20 @@ export const repository = {
           pagesFetched: r.pages_fetched,
           errorMessage: r.error_message ?? undefined,
         }));
-      } catch {
-        // fallback
+      } catch (err) {
+        rethrowIfStrict('listSyncJobs', err);
       }
     }
-    return previewSyncJobs;
+    return isStrictNoMockData() ? [] : previewSyncJobs;
   },
 
   async recordSyncJob(job: GraphSyncJob): Promise<void> {
-    previewSyncJobs.unshift(job);
-    if (previewSyncJobs.length > 50) previewSyncJobs.pop();
+    if (!isStrictNoMockData()) {
+      previewSyncJobs.unshift(job);
+      if (previewSyncJobs.length > 50) previewSyncJobs.pop();
+    }
 
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         await pool.query(
@@ -1629,14 +1709,14 @@ export const repository = {
             job.errorMessage ?? null,
           ]
         );
-      } catch {
-        // fallback already updated
+      } catch (err) {
+        rethrowIfStrict('recordSyncJob', err);
       }
     }
   },
 
   async listRbacMembers(): Promise<RbacMember[]> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         const res = await pool.query<{
@@ -1662,15 +1742,15 @@ export const repository = {
           lastSignIn: safeIso(r.last_sign_in),
           mfaEnabled: r.mfa_enabled,
         }));
-      } catch {
-        // fallback
+      } catch (err) {
+        rethrowIfStrict('listRbacMembers', err);
       }
     }
-    return mockStore.rbacMembers;
+    return isStrictNoMockData() ? liveNoDbCache.rbacMembers : mockStore.rbacMembers;
   },
 
   async updateRbacMemberRole(memberId: string, role: AdminRole): Promise<RbacMember | null> {
-    const pool = getPool();
+    const pool = getActivePoolOrThrowInProd();
     if (pool) {
       try {
         const res = await pool.query<{
@@ -1701,10 +1781,11 @@ export const repository = {
           };
         }
         return null;
-      } catch {
-        // fallback
+      } catch (err) {
+        rethrowIfStrict('updateRbacMemberRole', err);
       }
     }
+    if (isStrictNoMockData()) return null;
     const member = mockStore.rbacMembers.find((m) => m.id === memberId);
     if (!member) return null;
     member.role = role;

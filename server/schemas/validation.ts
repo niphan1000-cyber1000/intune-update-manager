@@ -127,5 +127,4 @@ export const createChangeRequestSchema = z.object({
 export const approveChangeRequestSchema = z.object({
   decision: z.enum(['Approved', 'Rejected']).default('Approved'),
   notes: z.string().trim().max(500).optional(),
-  dualControlOverride: z.boolean().optional(),
 });

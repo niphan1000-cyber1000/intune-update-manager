@@ -24,6 +24,7 @@ import { UpdateStatusText } from './StatusIndicator';
 
 interface UpdatePoliciesViewProps {
   userRole: AdminRole;
+  currentUserEmail?: string;
   readOnlyDemoMode: boolean;
   onDataChanged: () => void;
 }
@@ -40,6 +41,7 @@ interface PendingAction {
 
 export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
   userRole,
+  currentUserEmail,
   readOnlyDemoMode,
   onDataChanged,
 }) => {
@@ -908,31 +910,39 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      {cr.status === 'Pending Approval' && userRole === 'Global Update Administrator' && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setActionError(null);
-                            setPendingAction({
-                              title: 'Approve Policy Change Request',
-                              description: `Approve "${cr.title}" (${cr.id}) for deployment to ${cr.impact.affectedDevicesCount} endpoints?`,
-                              impactSummary: `API Plane: ${cr.impact.apiPlane}. Dual-control audit record will be stamped.`,
-                              confirmLabel: 'Approve Request',
-                              run: async () => {
-                                await apiClient.approveChangeRequest(
-                                  cr.id,
-                                  'Approved',
-                                  'Approved via Change Governance board.',
-                                  true
-                                );
-                              },
-                            });
-                          }}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 rounded whitespace-nowrap"
-                        >
-                          <Check className="w-3.5 h-3.5" /> Approve
-                        </button>
-                      )}
+                      {cr.status === 'Pending Approval' &&
+                        userRole === 'Global Update Administrator' &&
+                        (currentUserEmail && cr.requestedByEmail.toLowerCase() === currentUserEmail.toLowerCase() ? (
+                          <span
+                            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700 rounded whitespace-nowrap"
+                            title="Separation of Duties requires a different Global Update Administrator to approve this change request."
+                          >
+                            Awaiting Peer Admin Approval
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActionError(null);
+                              setPendingAction({
+                                title: 'Approve Policy Change Request',
+                                description: `Approve "${cr.title}" (${cr.id}) for deployment to ${cr.impact.affectedDevicesCount} endpoints?`,
+                                impactSummary: `API Plane: ${cr.impact.apiPlane}. Dual-control audit record will be stamped.`,
+                                confirmLabel: 'Approve Request',
+                                run: async () => {
+                                  await apiClient.approveChangeRequest(
+                                    cr.id,
+                                    'Approved',
+                                    'Approved via Change Governance board.'
+                                  );
+                                },
+                              });
+                            }}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 rounded whitespace-nowrap"
+                          >
+                            <Check className="w-3.5 h-3.5" /> Approve
+                          </button>
+                        ))}
 
                       {cr.status === 'Approved' && canWrite && (
                         <button
@@ -961,13 +971,14 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
                           type="button"
                           onClick={() => {
                             setActionError(null);
+                            const idempotencyKey = `rollback-${cr.id}-${Date.now()}`;
                             setPendingAction({
                               title: 'Rollback Intune Policy Configuration',
                               description: `Revert ${cr.targetPolicyName} configuration back to pre-change snapshot? (Note: already-installed Windows OS patches are not uninstalled automatically.)`,
                               impactSummary: `Reverts Intune ring settings for ${cr.impact.targetGroup} and records new Policy Version.`,
                               confirmLabel: 'Rollback Configuration',
                               run: async () => {
-                                await apiClient.rollbackChangeRequest(cr.id);
+                                await apiClient.rollbackChangeRequest(cr.id, idempotencyKey);
                               },
                             });
                           }}

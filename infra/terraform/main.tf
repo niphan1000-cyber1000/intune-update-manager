@@ -1,109 +1,139 @@
 terraform {
   required_version = ">= 1.6.0"
   required_providers {
-    google = {
-      source  = "hashicorp/google"
-      version = "~> 6.0"
+    azurerm = {
+      source  = "hashicorp/azurerm"
+      version = "~> 4.0"
     }
   }
 }
 
-provider "google" {
-  project = var.project_id
-  region  = var.region
-}
-
-resource "google_service_account" "app_runtime" {
-  account_id   = "intune-um-${var.environment}"
-  display_name = "Intune Update Manager Runtime (${var.environment})"
-}
-
-# Managed Secret Manager shells (populate secret versions out-of-band via CI/ops)
-resource "google_secret_manager_secret" "database_url" {
-  secret_id = "intune-um-${var.environment}-database-url"
-  replication {
-    auto {}
-  }
-}
-
-resource "google_secret_manager_secret" "session_secret" {
-  secret_id = "intune-um-${var.environment}-session-secret"
-  replication {
-    auto {}
-  }
-}
-
-resource "google_secret_manager_secret" "azure_client_secret" {
-  secret_id = "intune-um-${var.environment}-azure-client-secret"
-  replication {
-    auto {}
-  }
-}
-
-resource "google_secret_manager_secret_iam_member" "runtime_access" {
-  for_each = toset([
-    google_secret_manager_secret.database_url.id,
-    google_secret_manager_secret.session_secret.id,
-    google_secret_manager_secret.azure_client_secret.id,
-  ])
-  secret_id = each.value
-  role      = "roles/secretmanager.secretAccessor"
-  member    = "serviceAccount:${google_service_account.app_runtime.email}"
-}
-
-# PostgreSQL 16 with Automated Backups & Point-in-Time Recovery (PITR)
-resource "google_sql_database_instance" "postgres" {
-  name                = "intune-um-${var.environment}-pg"
-  database_version    = "POSTGRES_16"
-  region              = var.region
-  deletion_protection = var.environment == "production"
-
-  settings {
-    tier              = var.environment == "production" ? "db-custom-2-7680" : "db-f1-micro"
-    availability_type = var.environment == "production" ? "REGIONAL" : "ZONAL"
-
-    backup_configuration {
-      enabled                        = true
-      point_in_time_recovery_enabled = true
-      start_time                     = "02:00"
-      transaction_log_retention_days = 30
-      backup_retention_settings {
-        retained_backups = 30
-      }
-    }
-
-    ip_configuration {
-      ipv4_enabled = false
-      ssl_mode     = "ENCRYPTED_ONLY"
+provider "azurerm" {
+  features {
+    key_vault {
+      purge_soft_delete_on_destroy    = false
+      recover_soft_deleted_key_vaults = true
     }
   }
 }
 
-resource "google_sql_database" "app_db" {
-  name     = "intune_update_manager"
-  instance = google_sql_database_instance.postgres.name
+data "azurerm_client_config" "current" {}
+
+resource "azurerm_resource_group" "main" {
+  name     = "rg-intune-um-${var.environment}"
+  location = var.azure_location
+
+  tags = {
+    application = "intune-update-manager"
+    environment = var.environment
+    managed_by  = "terraform"
+  }
 }
 
-resource "google_cloud_run_v2_service" "app" {
-  name     = "intune-update-manager-${var.environment}"
-  location = var.region
+resource "azurerm_log_analytics_workspace" "logs" {
+  name                = "law-intune-um-${var.environment}"
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+  sku                 = "PerGB2018"
+  retention_in_days   = var.environment == "production" ? 90 : 30
+}
+
+resource "azurerm_key_vault" "secrets" {
+  name                        = substr("kv-intuneum-${var.environment}-${var.resource_suffix}", 0, 24)
+  location                    = azurerm_resource_group.main.location
+  resource_group_name         = azurerm_resource_group.main.name
+  tenant_id                   = var.azure_tenant_id
+  sku_name                    = "standard"
+  rbac_authorization_enabled  = true
+  purge_protection_enabled    = var.environment == "production"
+  soft_delete_retention_days  = 30
+  enabled_for_disk_encryption = false
+}
+
+# Managed PostgreSQL 16 Flexible Server with automated backups & TLS enforcement
+resource "azurerm_postgresql_flexible_server" "postgres" {
+  name                          = "psql-intune-um-${var.environment}-${var.resource_suffix}"
+  resource_group_name           = azurerm_resource_group.main.name
+  location                      = azurerm_resource_group.main.location
+  version                       = "16"
+  administrator_login           = var.postgres_admin_username
+  administrator_password        = var.postgres_admin_password
+  sku_name                      = var.environment == "production" ? "GP_Standard_D2s_v3" : "B_Standard_B1ms"
+  storage_mb                    = var.environment == "production" ? 65536 : 32768
+  backup_retention_days         = var.environment == "production" ? 30 : 7
+  geo_redundant_backup_enabled  = var.environment == "production"
+  public_network_access_enabled = var.allow_public_postgres_access
+
+  dynamic "high_availability" {
+    for_each = var.environment == "production" ? [1] : []
+    content {
+      mode = "ZoneRedundant"
+    }
+  }
+}
+
+resource "azurerm_postgresql_flexible_server_configuration" "require_ssl" {
+  name      = "require_secure_transport"
+  server_id = azurerm_postgresql_flexible_server.postgres.id
+  value     = "ON"
+}
+
+resource "azurerm_postgresql_flexible_server_database" "app_db" {
+  name      = "intune_update_manager"
+  server_id = azurerm_postgresql_flexible_server.postgres.id
+  collation = "en_US.utf8"
+  charset   = "utf8"
+}
+
+resource "azurerm_container_app_environment" "env" {
+  name                       = "cae-intune-um-${var.environment}"
+  location                   = azurerm_resource_group.main.location
+  resource_group_name        = azurerm_resource_group.main.name
+  log_analytics_workspace_id = azurerm_log_analytics_workspace.logs.id
+}
+
+resource "azurerm_container_app" "app" {
+  name                         = "ca-intune-um-${var.environment}"
+  container_app_environment_id = azurerm_container_app_environment.env.id
+  resource_group_name          = azurerm_resource_group.main.name
+  revision_mode                = "Single"
+
+  identity {
+    type = "SystemAssigned"
+  }
+
+  secret {
+    name  = "database-url"
+    value = "postgresql://${var.postgres_admin_username}:${urlencode(var.postgres_admin_password)}@${azurerm_postgresql_flexible_server.postgres.fqdn}:5432/${azurerm_postgresql_flexible_server_database.app_db.name}?sslmode=require"
+  }
+
+  secret {
+    name  = "session-secret"
+    value = var.session_secret
+  }
+
+  secret {
+    name  = "azure-client-secret"
+    value = var.azure_client_secret
+  }
 
   template {
-    service_account = google_service_account.app_runtime.email
-    scaling {
-      min_instance_count = var.environment == "production" ? 2 : 0
-      max_instance_count = 10
-    }
+    min_replicas = var.environment == "production" ? 2 : 0
+    max_replicas = 10
 
-    containers {
-      image = var.container_image
-      ports {
-        container_port = 3000
-      }
+    container {
+      name   = "intune-update-manager"
+      image  = var.container_image
+      cpu    = var.environment == "production" ? 1.0 : 0.5
+      memory = var.environment == "production" ? "2Gi" : "1Gi"
 
       env {
         name  = "NODE_ENV"
         value = "production"
+      }
+      env {
+        name  = "PORT"
+        value = "3000"
       }
       env {
         name  = "INTUNE_DATA_SOURCE"
@@ -126,49 +156,55 @@ resource "google_cloud_run_v2_service" "app" {
         value = var.azure_client_id
       }
       env {
-        name = "DATABASE_URL"
-        value_source {
-          secret_key_ref {
-            secret  = google_secret_manager_secret.database_url.secret_id
-            version = "latest"
-          }
-        }
+        name  = "AZURE_REDIRECT_URI"
+        value = "${trimsuffix(var.app_url, "/")}/api/auth/entra/callback"
       }
       env {
-        name = "SESSION_SECRET"
-        value_source {
-          secret_key_ref {
-            secret  = google_secret_manager_secret.session_secret.secret_id
-            version = "latest"
-          }
-        }
+        name        = "DATABASE_URL"
+        secret_name = "database-url"
       }
       env {
-        name = "AZURE_CLIENT_SECRET"
-        value_source {
-          secret_key_ref {
-            secret  = google_secret_manager_secret.azure_client_secret.secret_id
-            version = "latest"
-          }
-        }
+        name        = "SESSION_SECRET"
+        secret_name = "session-secret"
+      }
+      env {
+        name        = "AZURE_CLIENT_SECRET"
+        secret_name = "azure-client-secret"
       }
 
       liveness_probe {
-        http_get {
-          path = "/api/health/live"
-        }
-        initial_delay_seconds = 10
-        period_seconds        = 30
+        transport               = "HTTP"
+        path                    = "/api/health/live"
+        port                    = 3000
+        initial_delay           = 10
+        interval_seconds        = 30
+        failure_count_threshold = 3
       }
 
-      startup_probe {
-        http_get {
-          path = "/api/health/ready"
-        }
-        initial_delay_seconds = 5
-        period_seconds        = 10
-        failure_threshold     = 6
+      readiness_probe {
+        transport               = "HTTP"
+        path                    = "/api/health/ready"
+        port                    = 3000
+        initial_delay           = 5
+        interval_seconds        = 10
+        failure_count_threshold = 6
       }
     }
   }
+
+  ingress {
+    external_enabled           = true
+    allow_insecure_connections = false
+    target_port                = 3000
+    traffic_weight {
+      latest_revision = true
+      percentage      = 100
+    }
+  }
+}
+
+resource "azurerm_role_assignment" "app_kv_secrets_user" {
+  scope                = azurerm_key_vault.secrets.id
+  role_definition_name = "Key Vault Secrets User"
+  principal_id         = azurerm_container_app.app.identity[0].principal_id
 }

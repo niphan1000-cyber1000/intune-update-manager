@@ -258,7 +258,9 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
               <div className="mt-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
                 {sysStatus.graph.activeMode === 'mock-demo'
                   ? 'Phase 1: Mock Demonstration Dataset'
-                  : 'Phase 2/3: Live Microsoft Graph API'}
+                  : sysStatus.graph.activeMode === 'graph-disconnected'
+                    ? 'Live Microsoft Graph Disconnected (Mock Fallback Disabled)'
+                    : 'Phase 2/3: Live Microsoft Graph API'}
               </div>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                 Circuit Breaker: <span className="font-mono">{sysStatus.graph.connectionHealth.circuitBreakerState}</span>

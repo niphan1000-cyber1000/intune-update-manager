@@ -248,8 +248,27 @@ export async function runGraphSync(
   const jobId = `sync-${crypto.randomBytes(4).toString('hex')}`;
   const startedAt = new Date().toISOString();
   const requestedMode = (process.env.INTUNE_DATA_SOURCE || 'mock').toLowerCase();
+  const isProd = (process.env.NODE_ENV || '').toLowerCase() === 'production';
 
-  if (requestedMode !== 'graph' || !graphClient.isEntraConfigured()) {
+  if (requestedMode === 'graph' || isProd) {
+    if (!graphClient.isEntraConfigured()) {
+      const failedJob: GraphSyncJob = {
+        id: jobId,
+        syncType,
+        status: 'Failed',
+        startedAt,
+        completedAt: new Date().toISOString(),
+        devicesSynced: 0,
+        policiesSynced: 0,
+        pagesFetched: 0,
+        errorMessage: 'Microsoft Entra ID credentials are not configured for Live Graph synchronization.',
+      };
+      graphClient.setSyncingState(false);
+      await repository.recordSyncJob(failedJob);
+      await repository.recordSystemEvent('error', 'graph-sync', failedJob.errorMessage!, { jobId, syncType });
+      return failedJob;
+    }
+  } else {
     const [devices, rings, features, qualities, drivers] = await Promise.all([
       repository.listDevices(),
       repository.listUpdateRings(),

@@ -346,10 +346,10 @@ export const apiClient = {
     });
   },
 
-  approveChangeRequest(id: string, decision: 'Approved' | 'Rejected', notes?: string, dualControlOverride?: boolean) {
+  approveChangeRequest(id: string, decision: 'Approved' | 'Rejected', notes?: string) {
     return requestJson(`/api/change-requests/${encodeURIComponent(id)}/approve`, {
       method: 'POST',
-      body: JSON.stringify({ decision, notes, dualControlOverride }),
+      body: JSON.stringify({ decision, notes }),
     });
   },
 
@@ -361,9 +361,10 @@ export const apiClient = {
     });
   },
 
-  rollbackChangeRequest(id: string) {
+  rollbackChangeRequest(id: string, idempotencyKey: string) {
     return requestJson(`/api/change-requests/${encodeURIComponent(id)}/rollback`, {
       method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
       body: JSON.stringify({ confirmed: true }),
     });
   },

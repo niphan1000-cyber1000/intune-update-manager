@@ -123,24 +123,42 @@ describe('API Security, CSRF, RBAC & Governance Integration Tests', () => {
     expect(crRes.status).toBe(201);
     const crId = crRes.body.changeRequest.id as string;
 
-    // Self-approval without dualControlOverride must be blocked
+    // Self-approval must be blocked EVEN IF client tries to pass dualControlOverride: true
     const selfApproveBlocked = await request(app)
       .post(`/api/change-requests/${crId}/approve`)
       .set('Authorization', `Bearer ${adminToken}`)
-      .send({ decision: 'Approved' });
+      .send({ decision: 'Approved', dualControlOverride: true });
     expect(selfApproveBlocked.status).toBe(403);
     expect(selfApproveBlocked.body.code).toBe('SEPARATION_OF_DUTIES');
 
-    // Approve with explicit dualControlOverride
+    // A second, distinct Global Update Administrator must approve (Dual Control)
+    const peerAdminSession = await createSessionForUser({
+      id: 'usr-peer-admin-002',
+      displayName: 'Peer Global Admin',
+      email: 'peer-admin@contoso-th.com',
+      role: 'Global Update Administrator',
+      tenantName: 'Contoso Enterprise Thailand (Demo Tenant)',
+      tenantId: '4f29a812-demo-4b7c-9e10-contosoth001',
+      authMode: 'demo-session',
+      scopes: ROLE_SCOPES['Global Update Administrator'],
+    });
     const approveRes = await request(app)
       .post(`/api/change-requests/${crId}/approve`)
-      .set('Authorization', `Bearer ${adminToken}`)
-      .send({ decision: 'Approved', dualControlOverride: true, notes: 'Approved in security test' });
+      .set('Authorization', `Bearer ${peerAdminSession.token}`)
+      .send({ decision: 'Approved', notes: 'Approved by peer admin under dual control' });
     expect(approveRes.status).toBe(200);
     expect(approveRes.body.changeRequest.status).toBe('Approved');
 
+    // Deploy without Idempotency-Key must be rejected with 400
+    const deployMissingKey = await request(app)
+      .post(`/api/change-requests/${crId}/deploy`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ confirmed: true });
+    expect(deployMissingKey.status).toBe(400);
+    expect(deployMissingKey.body.code).toBe('IDEMPOTENCY_KEY_REQUIRED');
+
     // Deploy with Idempotency-Key
-    const idempKey = `idem-${Date.now()}`;
+    const idempKey = `idem-deploy-${Date.now()}`;
     const deployRes = await request(app)
       .post(`/api/change-requests/${crId}/deploy`)
       .set('Authorization', `Bearer ${adminToken}`)
@@ -158,13 +176,41 @@ describe('API Security, CSRF, RBAC & Governance Integration Tests', () => {
     expect(replayRes.status).toBe(200);
     expect(replayRes.body.idempotentReplay).toBe(true);
 
-    // Rollback restores pre-change snapshot
-    const rollbackRes = await request(app)
+    // Rollback without Idempotency-Key must be rejected with 400
+    const rollbackMissingKey = await request(app)
       .post(`/api/change-requests/${crId}/rollback`)
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ confirmed: true });
+    expect(rollbackMissingKey.status).toBe(400);
+    expect(rollbackMissingKey.body.code).toBe('IDEMPOTENCY_KEY_REQUIRED');
+
+    // Reusing the deploy Idempotency-Key for rollback must be rejected with 409 conflict
+    const rollbackConflictKey = await request(app)
+      .post(`/api/change-requests/${crId}/rollback`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .set('Idempotency-Key', idempKey)
+      .send({ confirmed: true });
+    expect(rollbackConflictKey.status).toBe(409);
+    expect(rollbackConflictKey.body.code).toBe('IDEMPOTENCY_KEY_CONFLICT');
+
+    // Rollback with unique Idempotency-Key restores pre-change snapshot
+    const rollbackKey = `idem-rollback-${Date.now()}`;
+    const rollbackRes = await request(app)
+      .post(`/api/change-requests/${crId}/rollback`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .set('Idempotency-Key', rollbackKey)
+      .send({ confirmed: true });
     expect(rollbackRes.status).toBe(200);
     expect(rollbackRes.body.changeRequest.status).toBe('Rolled Back');
+
+    // Replaying rollback with the same Idempotency-Key returns idempotentReplay
+    const rollbackReplay = await request(app)
+      .post(`/api/change-requests/${crId}/rollback`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .set('Idempotency-Key', rollbackKey)
+      .send({ confirmed: true });
+    expect(rollbackReplay.status).toBe(200);
+    expect(rollbackReplay.body.idempotentReplay).toBe(true);
 
     // Re-enable read-only mode
     await request(app)

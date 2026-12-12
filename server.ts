@@ -6,9 +6,10 @@ import fs from 'fs';
 import helmet from 'helmet';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { isProductionEnvironment, validateRuntimeConfiguration } from './server/config/envValidation.ts';
 import { ensureDatabaseSchema } from './server/db/migrate.ts';
 import { closePool, isDatabaseConfigured, verifyDatabaseHealth } from './server/db/pool.ts';
-import { repository } from './server/db/repository.ts';
+import { DatabaseUnavailableError, repository } from './server/db/repository.ts';
 import {
   isSessionSecretValidForProduction,
   requireAuth,
@@ -92,15 +93,20 @@ export function createApiApp() {
   });
 
   app.get('/api/health/ready', async (_req, res) => {
+    const prod = isProductionEnvironment();
     const db = await verifyDatabaseHealth();
-    const dbReady = !isDatabaseConfigured() || db.healthy;
-    const secretReady = !isProduction || isSessionSecretValidForProduction();
-    const ready = dbReady && secretReady;
+    const configValidation = validateRuntimeConfiguration();
+    const dbReady = prod ? db.configured && db.healthy : !isDatabaseConfigured() || db.healthy;
+    const secretReady = !prod || isSessionSecretValidForProduction();
+    const configReady = !prod || configValidation.valid;
+    const ready = dbReady && secretReady && configReady;
     res.status(ready ? 200 : 503).json({
       status: ready ? 'ready' : 'not_ready',
       databaseConfigured: db.configured,
       databaseHealthy: db.healthy,
       sessionSecretReady: secretReady,
+      configValid: configReady,
+      configErrorCount: configValidation.errors.length,
       timestamp: new Date().toISOString(),
     });
   });
@@ -170,6 +176,14 @@ export function createApiApp() {
       })
     );
     if (res.headersSent) return;
+    if (err instanceof DatabaseUnavailableError) {
+      res.status(503).json({
+        error: err.message,
+        code: 'DATABASE_UNAVAILABLE',
+        correlationId: req.correlationId,
+      });
+      return;
+    }
     res.status(500).json({
       error: 'Internal server error occurred. Reference correlation ID when contacting support.',
       correlationId: req.correlationId,
@@ -210,12 +224,26 @@ function resolveListenConfig(isProduction: boolean): { port: number; host: strin
 }
 
 async function startServer() {
-  const isProduction = process.env.NODE_ENV === 'production';
-  if (isProduction && !isSessionSecretValidForProduction()) {
-    throw new Error('Production startup aborted: SESSION_SECRET must be set (>= 32 characters).');
+  const isProduction = isProductionEnvironment();
+  const configValidation = validateRuntimeConfiguration();
+  if (isProduction && !configValidation.valid) {
+    throw new Error(
+      `Production startup aborted due to invalid configuration:\n- ${configValidation.errors.join('\n- ')}`
+    );
+  }
+  if (configValidation.warnings.length > 0) {
+    console.warn('[Config Warnings]', configValidation.warnings.join(' | '));
   }
 
-  await ensureDatabaseSchema();
+  const migrated = await ensureDatabaseSchema({ required: isProduction });
+  if (isProduction) {
+    const dbHealth = await verifyDatabaseHealth();
+    if (!migrated || !dbHealth.healthy) {
+      throw new Error(
+        `Production startup aborted: PostgreSQL database health check failed (${dbHealth.error || 'unhealthy'}).`
+      );
+    }
+  }
 
   const app = createApiApp();
   const { port: PORT, host: HOST } = resolveListenConfig(isProduction);

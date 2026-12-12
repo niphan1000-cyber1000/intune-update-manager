@@ -49,11 +49,28 @@ export function getGraphIntegrationStatus(): GraphIntegrationStatus {
   const dbStatus = getDatabaseStatusSnapshot();
   const connectionHealth = graphClient.getHealthSnapshot();
 
-  // Strictly require BOTH explicit 'graph' request AND verified live Graph connectivity
-  const activeMode: DataSourceMode =
-    requestedMode === 'graph' && entraConfigured && connectionHealth.connected
-      ? 'microsoft-graph-live'
-      : 'mock-demo';
+  // Strictly require BOTH explicit 'graph' request AND verified live Graph connectivity.
+  // Never fall back to 'mock-demo' when live Graph mode or production is requested.
+  const isProd = (process.env.NODE_ENV || '').toLowerCase() === 'production';
+  let activeMode: DataSourceMode = 'mock-demo';
+  if (requestedMode === 'graph' || isProd) {
+    activeMode =
+      entraConfigured && connectionHealth.connected
+        ? 'microsoft-graph-live'
+        : 'graph-disconnected';
+  }
+
+  let disclaimer: string;
+  if (activeMode === 'microsoft-graph-live') {
+    disclaimer = 'Connected and verified against Microsoft Graph API via server-side Entra ID flow.';
+  } else if (activeMode === 'graph-disconnected') {
+    disclaimer = entraConfigured
+      ? 'Microsoft Graph Live Mode is active, but Graph connectivity probe has not succeeded yet. Mock fallback is disabled.'
+      : 'Microsoft Graph Live Mode is active, but Entra ID credentials are missing. Mock fallback is disabled.';
+  } else {
+    disclaimer =
+      'Phase 1 Demonstration Dataset Active: Displaying simulated enterprise telemetry. No live Microsoft Intune tenant is connected.';
+  }
 
   return {
     activeMode,
@@ -129,11 +146,6 @@ export function getGraphIntegrationStatus(): GraphIntegrationStatus {
         apiPlane: 'Windows Update for Business DS',
       },
     ],
-    disclaimer:
-      activeMode === 'mock-demo'
-        ? requestedMode === 'graph' && entraConfigured
-          ? 'Microsoft Graph Live Mode requested, awaiting verified Graph connectivity probe. Displaying Phase 1 simulated dataset.'
-          : 'Phase 1 Demonstration Dataset Active: Displaying simulated enterprise telemetry. No live Microsoft Intune tenant is connected.'
-        : 'Connected and verified against Microsoft Graph API via server-side Entra ID flow.',
+    disclaimer,
   };
 }

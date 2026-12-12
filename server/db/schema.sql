@@ -300,3 +300,9 @@ CREATE INDEX IF NOT EXISTS idx_user_sessions_expires ON user_sessions (expires_a
 CREATE INDEX IF NOT EXISTS idx_oidc_auth_states_expires ON oidc_auth_states (expires_at);
 CREATE INDEX IF NOT EXISTS idx_change_requests_status ON change_requests (status, requested_at DESC);
 CREATE INDEX IF NOT EXISTS idx_policy_versions_policy_id ON policy_versions (policy_id, version_number DESC);
+
+-- Idempotent forward-compatible column additions for existing databases
+ALTER TABLE change_requests ADD COLUMN IF NOT EXISTS requested_by_id VARCHAR(128);
+ALTER TABLE change_requests ADD COLUMN IF NOT EXISTS approved_by_id VARCHAR(128);
+ALTER TABLE change_requests ADD COLUMN IF NOT EXISTS rollback_idempotency_key VARCHAR(128) UNIQUE;
+

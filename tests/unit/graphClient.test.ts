@@ -28,7 +28,7 @@ describe('Microsoft Graph Client, Sync Worker & Entra OIDC Controls', () => {
     const status = getGraphIntegrationStatus();
     expect(status.entraConfigured).toBe(true);
     expect(status.connectionHealth.connected).toBe(false);
-    expect(status.activeMode).toBe('mock-demo');
+    expect(status.activeMode).toBe('graph-disconnected');
 
     delete process.env.INTUNE_DATA_SOURCE;
     delete process.env.AZURE_TENANT_ID;

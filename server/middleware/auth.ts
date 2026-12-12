@@ -108,9 +108,10 @@ function verifySignedToken(token: string): string | null {
 
 export async function createSessionForUser(user: SessionUser): Promise<{ token: string; user: SessionUser }> {
   const sessionId = crypto.randomBytes(24).toString('hex');
+  const signedToken = signSessionId(sessionId);
   const expiresAtMs = Date.now() + 8 * 60 * 60 * 1000;
   await repository.saveSession(sessionId, user, expiresAtMs);
-  return { token: signSessionId(sessionId), user };
+  return { token: signedToken, user };
 }
 
 export async function createLeastPrivilegeDemoSession(): Promise<{ token: string; user: SessionUser }> {

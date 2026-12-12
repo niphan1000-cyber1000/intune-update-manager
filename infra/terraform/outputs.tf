@@ -1,14 +1,19 @@
-output "service_url" {
-  description = "Deployed Cloud Run service URL"
-  value       = google_cloud_run_v2_service.app.uri
+output "container_app_url" {
+  description = "Deployed Azure Container App HTTPS FQDN"
+  value       = "https://${azurerm_container_app.app.ingress[0].fqdn}"
 }
 
-output "postgres_instance_connection_name" {
-  description = "Cloud SQL PostgreSQL instance connection name"
-  value       = google_sql_database_instance.postgres.connection_name
+output "postgres_server_fqdn" {
+  description = "Azure PostgreSQL Flexible Server FQDN"
+  value       = azurerm_postgresql_flexible_server.postgres.fqdn
 }
 
-output "runtime_service_account" {
-  description = "Runtime IAM service account email"
-  value       = google_service_account.app_runtime.email
+output "key_vault_uri" {
+  description = "Azure Key Vault URI"
+  value       = azurerm_key_vault.secrets.vault_uri
+}
+
+output "container_app_principal_id" {
+  description = "Managed Identity Principal ID of the Azure Container App"
+  value       = azurerm_container_app.app.identity[0].principal_id
 }

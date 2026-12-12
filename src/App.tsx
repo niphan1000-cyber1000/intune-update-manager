@@ -360,8 +360,12 @@ export function App() {
                 <Unlock className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
               )}
               <span>
-                {apiMeta?.dataSource === 'microsoft-graph-live' ? 'Live Graph' : 'Mock Demo Data'} &middot;{' '}
-                {readOnlyActive ? 'Read-Only' : 'Sandbox Write'}
+                {apiMeta?.dataSource === 'microsoft-graph-live'
+                  ? 'Live Graph'
+                  : apiMeta?.dataSource === 'graph-disconnected'
+                    ? 'Graph Disconnected'
+                    : 'Mock Demo Data'}{' '}
+                &middot; {readOnlyActive ? 'Read-Only' : 'Sandbox Write'}
               </span>
             </button>
 
@@ -378,6 +382,22 @@ export function App() {
         </header>
 
         {/* Transparent Data Source & Freshness Banner */}
+        {apiMeta && apiMeta.dataSource === 'graph-disconnected' && (
+          <div className="px-4 lg:px-6 py-2 bg-amber-50 dark:bg-amber-950/40 border-b border-amber-200 dark:border-amber-800 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200">
+            <span>
+              <strong>Live Microsoft Graph Disconnected:</strong>{' '}
+              {apiMeta.disclaimer}
+            </span>
+            <button
+              type="button"
+              onClick={() => handleNavigate('admin')}
+              className="font-medium text-amber-900 dark:text-amber-100 underline whitespace-nowrap"
+            >
+              Configure &amp; Probe Graph &rarr;
+            </button>
+          </div>
+        )}
+
         {apiMeta && apiMeta.dataSource === 'mock-demo' && (
           <div className="px-4 lg:px-6 py-2 bg-slate-100 dark:bg-slate-900/80 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400">
             <span>
@@ -419,6 +439,7 @@ export function App() {
           {activeModule === 'policies' && sessionUser && (
             <UpdatePoliciesView
               userRole={sessionUser.role}
+              currentUserEmail={sessionUser.email}
               readOnlyDemoMode={readOnlyActive}
               onDataChanged={loadDashboard}
             />

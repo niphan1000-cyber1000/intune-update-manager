@@ -13,13 +13,24 @@ let migrationPromise: Promise<boolean> | null = null;
  * Ensures PostgreSQL schema is applied idempotently when DATABASE_URL is configured.
  * In mock mode (INTUNE_DATA_SOURCE !== 'graph'), seeds baseline demonstration entities once if empty.
  */
-export async function ensureDatabaseSchema(): Promise<boolean> {
-  if (!isDatabaseConfigured()) return false;
+export async function ensureDatabaseSchema(options?: { required?: boolean }): Promise<boolean> {
+  const required = options?.required ?? (process.env.NODE_ENV || '').toLowerCase() === 'production';
+  if (!isDatabaseConfigured()) {
+    if (required) {
+      throw new Error('PostgreSQL migration aborted: DATABASE_URL is required in production.');
+    }
+    return false;
+  }
   if (migrationPromise) return migrationPromise;
 
   migrationPromise = (async () => {
     const pool = getPool();
-    if (!pool) return false;
+    if (!pool) {
+      if (required) {
+        throw new Error('PostgreSQL migration aborted: failed to initialize database pool.');
+      }
+      return false;
+    }
 
     const schemaPath = path.join(__dirname, 'schema.sql');
     const schemaSql = fs.readFileSync(schemaPath, 'utf8');
@@ -31,12 +42,13 @@ export async function ensureDatabaseSchema(): Promise<boolean> {
       await client.query('SELECT pg_advisory_xact_lock(74219011)');
       await client.query(schemaSql);
 
-      // Seed demo records ONLY if non-live mode and tables are freshly created
+      // Seed demo records ONLY if non-live mode, non-production, and tables are freshly created
+      const isProd = (process.env.NODE_ENV || '').toLowerCase() === 'production';
       const isGraphMode = (process.env.INTUNE_DATA_SOURCE || 'mock').toLowerCase() === 'graph';
       const { rows: groupCountRows } = await client.query<{ cnt: string }>('SELECT COUNT(*)::text AS cnt FROM deployment_groups');
       const isEmpty = Number(groupCountRows[0]?.cnt || '0') === 0;
 
-      if (!isGraphMode && isEmpty) {
+      if (!isProd && !isGraphMode && isEmpty) {
         for (const grp of mockStore.deploymentGroups) {
           await client.query(
             `INSERT INTO deployment_groups (id, entra_group_id, name, tier, description, ring_id, ring_name, maintenance_window, owner_email)
@@ -251,8 +263,12 @@ export async function ensureDatabaseSchema(): Promise<boolean> {
       return true;
     } catch (err) {
       await client.query('ROLLBACK').catch(() => undefined);
-      console.error('[Database Migration Error]', err instanceof Error ? err.message : err);
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error('[Database Migration Error]', msg);
       migrationPromise = null;
+      if (required) {
+        throw new Error(`PostgreSQL schema migration failed: ${msg}`);
+      }
       return false;
     } finally {
       client.release();
@@ -265,14 +281,21 @@ export async function ensureDatabaseSchema(): Promise<boolean> {
 const isEntryFile =
   process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
 if (isEntryFile) {
-  ensureDatabaseSchema()
+  const requireDb =
+    process.argv.includes('--require-db') || (process.env.NODE_ENV || '').toLowerCase() === 'production';
+  ensureDatabaseSchema({ required: requireDb })
     .then(async (ok) => {
+      if (!ok && requireDb) {
+        console.error('Migration failed: DATABASE_URL is required.');
+        await closePool();
+        process.exit(1);
+      }
       console.log(ok ? 'PostgreSQL schema migration complete.' : 'Skipped: DATABASE_URL not configured.');
       await closePool();
-      process.exit(ok ? 0 : 0);
+      process.exit(0);
     })
     .catch(async (err) => {
-      console.error('Migration failed:', err);
+      console.error('Migration failed:', err instanceof Error ? err.message : err);
       await closePool();
       process.exit(1);
     });

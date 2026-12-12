@@ -1,6 +1,7 @@
+import { isProductionEnvironment } from '../config/envValidation.ts';
 import { repository } from '../db/repository.ts';
 import type { PolicyChangeRequest, UpdateRingPolicy } from '../types.ts';
-import { graphClient } from './graphClient.ts';
+import { GraphApiError, graphClient } from './graphClient.ts';
 
 /**
  * Live Microsoft Graph Policy Deployment & Rollback Dispatcher
@@ -8,6 +9,16 @@ import { graphClient } from './graphClient.ts';
  * - Intune Device Management: /deviceManagement/deviceConfigurations
  * - Windows Update for Business DS: /admin/windows/updates/deployments
  */
+
+export class UnsupportedGraphOperationError extends Error {
+  readonly status = 501;
+  readonly code = 'GRAPH_OPERATION_UNSUPPORTED';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'UnsupportedGraphOperationError';
+  }
+}
 
 function toGraphAutoMode(behavior?: string): string {
   switch (behavior) {
@@ -29,7 +40,9 @@ export async function executePolicyChangeOnGraph(
   isRollback = false
 ): Promise<{ executedOnGraph: boolean; outcome: 'Succeeded' | 'Simulated (Mock Mode)'; details: string }> {
   const requestedMode = (process.env.INTUNE_DATA_SOURCE || 'mock').toLowerCase();
-  if (requestedMode !== 'graph' || !graphClient.isEntraConfigured()) {
+  const requireLiveGraph = requestedMode === 'graph' || isProductionEnvironment();
+
+  if (!requireLiveGraph && !graphClient.isEntraConfigured()) {
     const details = isRollback
       ? `Rolled back ${cr.targetPolicyName} in sandbox store (mock mode).`
       : `Applied ${cr.changeType} on ${cr.targetPolicyName} in sandbox store (mock mode).`;
@@ -44,13 +57,72 @@ export async function executePolicyChangeOnGraph(
     return { executedOnGraph: false, outcome: 'Simulated (Mock Mode)', details };
   }
 
-  const values = isRollback && cr.previousSnapshot ? cr.previousSnapshot : cr.payload;
+  if (!graphClient.isEntraConfigured()) {
+    const errMsg =
+      'Microsoft Graph policy execution blocked: Entra ID credentials are not configured and mock fallback is disabled.';
+    await repository.recordPolicyDeployment({
+      changeRequestId: cr.id,
+      policyId: cr.targetPolicyId || cr.id,
+      apiPlane: cr.impact.apiPlane,
+      outcome: 'Failed',
+      details: errMsg,
+      executedBy: actorEmail,
+    });
+    throw new GraphApiError(errMsg, 503);
+  }
+
+  const values = isRollback ? cr.previousSnapshot : cr.payload;
 
   try {
-    if (
-      (cr.changeType === 'Modify Update Ring' || isRollback) &&
-      cr.targetPolicyId
-    ) {
+    if (isRollback) {
+      if (cr.changeType !== 'Modify Update Ring' || !cr.targetPolicyId || !values) {
+        throw new UnsupportedGraphOperationError(
+          `Automated Microsoft Graph rollback is not supported for "${cr.changeType}" without a target Update Ring ID and pre-change snapshot.`
+        );
+      }
+
+      const body: Record<string, unknown> = {
+        '@odata.type': '#microsoft.graph.windowsUpdateForBusinessConfiguration',
+      };
+      if (typeof values.featureUpdateDeferralDays === 'number') {
+        body.featureUpdatesDeferralPeriodInDays = values.featureUpdateDeferralDays;
+      }
+      if (typeof values.qualityUpdateDeferralDays === 'number') {
+        body.qualityUpdatesDeferralPeriodInDays = values.qualityUpdateDeferralDays;
+      }
+      if (typeof values.deadlineForQualityUpdatesDays === 'number') {
+        body.deadlineForQualityUpdatesInDays = values.deadlineForQualityUpdatesDays;
+      }
+      if (typeof values.gracePeriodDays === 'number') {
+        body.deadlineGracePeriodInDays = values.gracePeriodDays;
+      }
+      if (typeof values.status === 'string') {
+        body.qualityUpdatesPaused = values.status === 'Paused';
+      }
+      if (typeof values.autoRestartBehavior === 'string') {
+        body.automaticUpdateMode = toGraphAutoMode(values.autoRestartBehavior);
+      } else if (targetRing?.autoRestartBehavior) {
+        body.automaticUpdateMode = toGraphAutoMode(targetRing.autoRestartBehavior);
+      }
+
+      await graphClient.request(`/deviceManagement/deviceConfigurations/${encodeURIComponent(cr.targetPolicyId)}`, {
+        method: 'PATCH',
+        body,
+      });
+
+      const details = `Rolled back Intune WUfB Update Ring ${cr.targetPolicyId} via Microsoft Graph.`;
+      await repository.recordPolicyDeployment({
+        changeRequestId: cr.id,
+        policyId: cr.targetPolicyId,
+        apiPlane: 'Intune WUfB Ring API',
+        outcome: 'Rolled Back',
+        details,
+        executedBy: actorEmail,
+      });
+      return { executedOnGraph: true, outcome: 'Succeeded', details };
+    }
+
+    if (cr.changeType === 'Modify Update Ring' && cr.targetPolicyId && values) {
       const body: Record<string, unknown> = {
         '@odata.type': '#microsoft.graph.windowsUpdateForBusinessConfiguration',
       };
@@ -78,19 +150,19 @@ export async function executePolicyChangeOnGraph(
         body,
       });
 
-      const details = `${isRollback ? 'Rolled back' : 'Patched'} Intune WUfB Update Ring ${cr.targetPolicyId} via Microsoft Graph.`;
+      const details = `Patched Intune WUfB Update Ring ${cr.targetPolicyId} via Microsoft Graph.`;
       await repository.recordPolicyDeployment({
         changeRequestId: cr.id,
         policyId: cr.targetPolicyId,
         apiPlane: 'Intune WUfB Ring API',
-        outcome: isRollback ? 'Rolled Back' : 'Succeeded',
+        outcome: 'Succeeded',
         details,
         executedBy: actorEmail,
       });
       return { executedOnGraph: true, outcome: 'Succeeded', details };
     }
 
-    if (cr.changeType === 'Create Update Ring' && !isRollback) {
+    if (cr.changeType === 'Create Update Ring' && values) {
       await graphClient.request('/deviceManagement/deviceConfigurations', {
         method: 'POST',
         body: {
@@ -116,7 +188,7 @@ export async function executePolicyChangeOnGraph(
       return { executedOnGraph: true, outcome: 'Succeeded', details };
     }
 
-    if ((cr.changeType === 'Create Feature Policy' || cr.changeType === 'Create Quality Policy') && !isRollback) {
+    if ((cr.changeType === 'Create Feature Policy' || cr.changeType === 'Create Quality Policy') && values) {
       await graphClient.request('/admin/windows/updates/deployments', {
         method: 'POST',
         body: {
@@ -150,16 +222,9 @@ export async function executePolicyChangeOnGraph(
       return { executedOnGraph: true, outcome: 'Succeeded', details };
     }
 
-    const fallbackDetails = `Processed ${cr.changeType} for ${cr.targetPolicyName}.`;
-    await repository.recordPolicyDeployment({
-      changeRequestId: cr.id,
-      policyId: cr.targetPolicyId || cr.id,
-      apiPlane: cr.impact.apiPlane,
-      outcome: isRollback ? 'Rolled Back' : 'Succeeded',
-      details: fallbackDetails,
-      executedBy: actorEmail,
-    });
-    return { executedOnGraph: true, outcome: 'Succeeded', details: fallbackDetails };
+    throw new UnsupportedGraphOperationError(
+      `Live Microsoft Graph execution is not yet implemented for change type "${cr.changeType}". False-success fallback is disabled.`
+    );
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : 'Microsoft Graph policy deployment error.';
     await repository.recordPolicyDeployment({

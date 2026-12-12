@@ -1,4 +1,4 @@
-export type DataSourceMode = 'mock-demo' | 'microsoft-graph-live';
+export type DataSourceMode = 'mock-demo' | 'microsoft-graph-live' | 'graph-disconnected';
 
 export type AdminRole =
   | 'Global Update Administrator'
@@ -249,9 +249,11 @@ export interface PolicyChangeRequest {
   previousSnapshot?: Record<string, unknown>;
   impact: ChangeRequestImpact;
   status: ChangeRequestStatus;
+  requestedById?: string;
   requestedByEmail: string;
   requestedByName: string;
   requestedAt: string;
+  approvedById?: string;
   approvedByEmail?: string;
   approvedByName?: string;
   approvedAt?: string;
@@ -259,6 +261,7 @@ export interface PolicyChangeRequest {
   deployedByEmail?: string;
   deployedAt?: string;
   idempotencyKey?: string;
+  rollbackIdempotencyKey?: string;
   rollbackNotes?: string;
   rolledBackAt?: string;
 }
