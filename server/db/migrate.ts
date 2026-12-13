@@ -7,7 +7,12 @@ import { closePool, getPool, isDatabaseConfigured } from './pool.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const MIGRATIONS_DIR = path.join(__dirname, 'migrations');
+const MIGRATIONS_DIR =
+  [
+    path.join(__dirname, 'migrations'),
+    path.join(__dirname, 'server', 'db', 'migrations'),
+    path.resolve(process.cwd(), 'server', 'db', 'migrations'),
+  ].find((dir) => fs.existsSync(dir)) ?? path.join(__dirname, 'migrations');
 
 let migrationPromise: Promise<boolean> | null = null;
 
