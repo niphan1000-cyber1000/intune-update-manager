@@ -32,6 +32,7 @@ describe('R3 Release Engineering Suite (R3.1 – R3.6)', () => {
     expect(dockerfile).toContain('USER node');
     expect(dockerfile).toContain('HEALTHCHECK');
     expect(dockerfile).toContain('apk --no-cache upgrade');
+    expect(dockerfile).toContain('/usr/local/lib/node_modules/npm');
     expect(dockerfile).toContain('--production');
     expect(dockerfile).toContain('CMD ["node", "server.mjs"]');
     expect(scanScript).toContain('dangerouslySetInnerHTML');
