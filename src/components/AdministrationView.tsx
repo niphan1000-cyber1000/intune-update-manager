@@ -330,6 +330,35 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
             </div>
           </div>
 
+          {sysStatus.graphTelemetry && (
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+              {[
+                { label: 'Graph Requests', value: sysStatus.graphTelemetry.requestsTotal },
+                { label: 'Retries', value: sysStatus.graphTelemetry.retriesTotal },
+                { label: '429 Throttles', value: sysStatus.graphTelemetry.throttles429Total },
+                { label: 'Token Refreshes', value: sysStatus.graphTelemetry.tokenRefreshesTotal },
+                { label: 'Circuit Opens', value: sysStatus.graphTelemetry.circuitOpensTotal },
+                {
+                  label: 'Last Sync Duration',
+                  value:
+                    sysStatus.graphTelemetry.lastSyncDurationMs !== null
+                      ? `${sysStatus.graphTelemetry.lastSyncDurationMs} ms`
+                      : '—',
+                },
+              ].map((stat) => (
+                <div
+                  key={stat.label}
+                  className="px-3.5 py-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                >
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">{stat.label}</div>
+                  <div className="mt-0.5 text-sm font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                    {stat.value}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center gap-2.5">
             {bootstrap?.entraSsoConfigured && (
               <a
@@ -382,7 +411,19 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
                     <tr key={job.id}>
                       <td className="py-2.5 px-4 font-mono text-slate-900 dark:text-slate-100">{job.id}</td>
                       <td className="py-2.5 px-4 text-slate-700 dark:text-slate-300">{job.syncType}</td>
-                      <td className="py-2.5 px-4 font-medium text-slate-800 dark:text-slate-200">{job.status}</td>
+                      <td className="py-2.5 px-4 font-medium text-slate-800 dark:text-slate-200">
+                        <div>{job.status}</div>
+                        {job.truncated && (
+                          <div className="text-[11px] font-normal text-amber-700 dark:text-amber-400">
+                            Pagination cap reached (partial result)
+                          </div>
+                        )}
+                        {job.warnings && job.warnings.length > 0 && (
+                          <div className="text-[11px] font-normal text-amber-700 dark:text-amber-400">
+                            {job.warnings.length} reliability warning(s): {job.warnings[0]}
+                          </div>
+                        )}
+                      </td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
                         {job.devicesSynced} / {job.policiesSynced} / {job.pagesFetched}
                       </td>

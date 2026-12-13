@@ -9,6 +9,7 @@ import type {
   FeatureUpdatePolicy,
   GraphConnectionHealth,
   GraphSyncJob,
+  GraphTelemetryMetrics,
   ManagedWindowsDevice,
   NotificationAlert,
   PolicyChangeRequest,
@@ -165,6 +166,7 @@ export interface SystemStatusResponse {
     }>;
     disclaimer: string;
   };
+  graphTelemetry?: GraphTelemetryMetrics;
   sync: {
     syncInFlight: boolean;
     lastSyncedAt: string | null;

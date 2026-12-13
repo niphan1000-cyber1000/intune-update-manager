@@ -536,6 +536,7 @@ apiRouter.get('/system/status', requireAuth, async (_req: AuthenticatedRequest, 
   ]);
   res.json({
     graph: getGraphIntegrationStatus(),
+    graphTelemetry: graphClient.getTelemetryMetrics(),
     sync,
     settings,
     meta,

@@ -24,10 +24,15 @@ import { GraphApiError, graphClient } from './graphClient.ts';
  */
 
 const GRAPH_SYNC_LOCK_NAME = 'microsoft-graph-sync';
+const GRAPH_SYNC_LOCK_TTL_SECONDS = 600;
+const GRAPH_SYNC_RENEW_INTERVAL_MS = 120_000;
 const DEVICE_DELTA_RESOURCE_KEY = 'managedDevices';
-const DEVICE_DELTA_INITIAL_PATH =
-  "/deviceManagement/managedDevices/delta?$filter=operatingSystem eq 'Windows'&$select=id,azureADDeviceId,deviceName,userDisplayName,userPrincipalName,osVersion,operatingSystem,complianceState,lastSyncDateTime,isEncrypted,deviceCategoryDisplayName&$top=200";
+const DEVICE_DELTA_SELECT =
+  'id,azureADDeviceId,deviceName,userDisplayName,userPrincipalName,osVersion,operatingSystem,complianceState,lastSyncDateTime,isEncrypted,deviceCategoryDisplayName';
+const DEVICE_DELTA_INITIAL_PATH = `/deviceManagement/managedDevices/delta?$filter=operatingSystem eq 'Windows'&$select=${DEVICE_DELTA_SELECT}&$top=200`;
+const DEVICE_DELTA_UNFILTERED_PATH = `/deviceManagement/managedDevices/delta?$select=${DEVICE_DELTA_SELECT}&$top=200`;
 
+let startupTimer: ReturnType<typeof setTimeout> | null = null;
 let schedulerTimer: ReturnType<typeof setInterval> | null = null;
 
 interface RawGraphDevice {
@@ -483,7 +488,9 @@ export function normalizeGraphRing(raw: RawGraphWufbRing, assignedGroupId = 'una
   };
 }
 
-async function resolveRingAssignmentTarget(ringId: string): Promise<string> {
+async function resolveRingAssignmentTarget(
+  ringId: string
+): Promise<{ groupId: string; warning?: string }> {
   try {
     const res = await graphClient.request<{ value?: RawGraphAssignment[] }>(
       `/deviceManagement/deviceConfigurations/${encodeURIComponent(ringId)}/assignments`
@@ -495,35 +502,83 @@ async function resolveRingAssignmentTarget(ringId: string): Promise<string> {
         !a.target?.['@odata.type']?.toLowerCase().includes('exclusion') &&
         a.target?.groupId
     );
-    if (groupTarget?.target?.groupId) return groupTarget.target.groupId;
+    if (groupTarget?.target?.groupId) return { groupId: groupTarget.target.groupId };
 
     const allDevices = items.find((a) =>
       a.target?.['@odata.type']?.toLowerCase().includes('alldevicesassignmenttarget')
     );
-    if (allDevices) return 'all-devices';
-  } catch {
-    // Non-fatal if policy has no readable assignments
+    if (allDevices) return { groupId: 'all-devices' };
+    return { groupId: 'unassigned' };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      groupId: 'unassigned',
+      warning: `Could not resolve assignments for Update Ring ${ringId}: ${msg}`,
+    };
   }
-  return 'unassigned';
+}
+
+async function fetchDeviceDeltaWithFallback(
+  initialPath: string,
+  warnings: string[]
+): Promise<{
+  items: RawGraphDevice[];
+  removedIds: string[];
+  deltaLink: string | null;
+  pagesFetched: number;
+  truncated: boolean;
+}> {
+  try {
+    return await graphClient.fetchDeltaPages<RawGraphDevice>(initialPath);
+  } catch (err) {
+    if (
+      err instanceof GraphApiError &&
+      err.status === 400 &&
+      initialPath.includes('$filter=')
+    ) {
+      warnings.push(
+        'Tenant Graph /managedDevices/delta rejected $filter query; fell back to unfiltered delta with client-side Windows filtering.'
+      );
+      return await graphClient.fetchDeltaPages<RawGraphDevice>(DEVICE_DELTA_UNFILTERED_PATH);
+    }
+    throw err;
+  }
 }
 
 export async function runGraphSync(
   syncType: GraphSyncJob['syncType'] = 'Manual'
 ): Promise<GraphSyncJob> {
   const lockOwnerId = `${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
-  const acquired = await repository.acquireDistributedLock(GRAPH_SYNC_LOCK_NAME, lockOwnerId, 600);
+  const acquired = await repository.acquireDistributedLock(
+    GRAPH_SYNC_LOCK_NAME,
+    lockOwnerId,
+    GRAPH_SYNC_LOCK_TTL_SECONDS
+  );
   if (!acquired) {
     throw new Error('A Microsoft Graph synchronization job is already in progress.');
   }
 
+  const leaseHeartbeat = setInterval(() => {
+    repository
+      .acquireDistributedLock(GRAPH_SYNC_LOCK_NAME, lockOwnerId, GRAPH_SYNC_LOCK_TTL_SECONDS)
+      .catch(() => false);
+  }, GRAPH_SYNC_RENEW_INTERVAL_MS);
+  if (typeof leaseHeartbeat.unref === 'function') {
+    leaseHeartbeat.unref();
+  }
+
   const jobId = `sync-${crypto.randomBytes(4).toString('hex')}`;
-  const startedAt = new Date().toISOString();
+  const startedMs = Date.now();
+  const startedAt = new Date(startedMs).toISOString();
   const requestedMode = (process.env.INTUNE_DATA_SOURCE || 'mock').toLowerCase();
   const isProd = (process.env.NODE_ENV || '').toLowerCase() === 'production';
+  const warnings: string[] = [];
+  let anyTruncated = false;
 
   try {
     if (requestedMode === 'graph' || isProd) {
       if (!graphClient.isEntraConfigured()) {
+        const durationMs = Date.now() - startedMs;
         const failedJob: GraphSyncJob = {
           id: jobId,
           syncType,
@@ -533,9 +588,11 @@ export async function runGraphSync(
           devicesSynced: 0,
           policiesSynced: 0,
           pagesFetched: 0,
+          durationMs,
           errorMessage: 'Microsoft Entra ID credentials are not configured for Live Graph synchronization.',
         };
         graphClient.setSyncingState(false);
+        graphClient.recordSyncTelemetry(durationMs, 0);
         await repository.recordSyncJob(failedJob);
         await repository.recordSystemEvent('error', 'graph-sync', failedJob.errorMessage!, { jobId, syncType });
         return failedJob;
@@ -548,6 +605,7 @@ export async function runGraphSync(
         repository.listQualityPolicies(),
         repository.listDriverPolicies(),
       ]);
+      const durationMs = Date.now() - startedMs;
       const skippedJob: GraphSyncJob = {
         id: jobId,
         syncType,
@@ -557,8 +615,10 @@ export async function runGraphSync(
         devicesSynced: devices.length,
         policiesSynced: rings.length + features.length + qualities.length + drivers.length,
         pagesFetched: 1,
+        durationMs,
       };
       graphClient.setSyncingState(false, skippedJob.completedAt);
+      graphClient.recordSyncTelemetry(durationMs, 0);
       await repository.recordSyncJob(skippedJob);
       return skippedJob;
     }
@@ -572,7 +632,7 @@ export async function runGraphSync(
 
     const settings = await repository.getSystemSettings();
 
-    // R1.3: Execute Delta Sync when saved deltaLink exists, with HTTP 410 resync fallback
+    // R1.3 + R4.3: Execute Delta Sync when saved deltaLink exists, with HTTP 410 resync & 400 $filter fallback
     let savedDeltaLink =
       syncType === 'Initial Full' ? null : await repository.getSyncDeltaLink(DEVICE_DELTA_RESOURCE_KEY);
     let isDeltaExecution = Boolean(savedDeltaLink);
@@ -581,26 +641,40 @@ export async function runGraphSync(
       removedIds: string[];
       deltaLink: string | null;
       pagesFetched: number;
+      truncated: boolean;
     };
 
     try {
-      deviceDelta = await graphClient.fetchDeltaPages<RawGraphDevice>(
-        savedDeltaLink || DEVICE_DELTA_INITIAL_PATH
+      deviceDelta = await fetchDeviceDeltaWithFallback(
+        savedDeltaLink || DEVICE_DELTA_INITIAL_PATH,
+        warnings
       );
     } catch (deltaErr) {
       if (deltaErr instanceof GraphApiError && deltaErr.status === 410 && savedDeltaLink) {
         await repository.setSyncDeltaLink(DEVICE_DELTA_RESOURCE_KEY, null);
         savedDeltaLink = null;
         isDeltaExecution = false;
-        deviceDelta = await graphClient.fetchDeltaPages<RawGraphDevice>(DEVICE_DELTA_INITIAL_PATH);
+        warnings.push('Saved Graph delta token expired (HTTP 410); performed full device resync.');
+        deviceDelta = await fetchDeviceDeltaWithFallback(DEVICE_DELTA_INITIAL_PATH, warnings);
       } else {
         throw deltaErr;
       }
     }
 
+    if (deviceDelta.truncated) {
+      anyTruncated = true;
+      warnings.push(
+        `Managed device delta pagination stopped at ${deviceDelta.pagesFetched} pages; additional devices may remain.`
+      );
+    }
+
     const ringResult = await graphClient.fetchAllPages<RawGraphWufbRing>(
       "/deviceManagement/deviceConfigurations?$filter=isof('microsoft.graph.windowsUpdateForBusinessConfiguration')"
     );
+    if (ringResult.truncated) {
+      anyTruncated = true;
+      warnings.push(`Update Ring pagination reached ${ringResult.pagesFetched} pages cap.`);
+    }
     let totalPages = deviceDelta.pagesFetched + ringResult.pagesFetched;
 
     // R1.1: Resolve real Entra ID group assignments for each WUfB ring
@@ -608,7 +682,9 @@ export async function runGraphSync(
     const groupIdToRing = new Map<string, UpdateRingPolicy>();
     for (const rawRing of ringResult.items) {
       if (!rawRing.id) continue;
-      const targetGroupId = await resolveRingAssignmentTarget(rawRing.id);
+      const resolved = await resolveRingAssignmentTarget(rawRing.id);
+      if (resolved.warning) warnings.push(resolved.warning);
+      const targetGroupId = resolved.groupId;
       const ring = normalizeGraphRing(rawRing, targetGroupId);
       dedupedRingMap.set(rawRing.id, ring);
       if (targetGroupId !== 'unassigned' && targetGroupId !== 'all-devices') {
@@ -620,7 +696,7 @@ export async function runGraphSync(
     // Fetch Entra Group metadata + device memberships
     const syncedGroups: DeploymentGroup[] = [];
     const azureDeviceToGroupMapping = new Map<string, ResolvedDeviceGroupMapping>();
-    let allDevicesFallbackRing: UpdateRingPolicy | undefined = normalizedRings.find(
+    const allDevicesFallbackRing: UpdateRingPolicy | undefined = normalizedRings.find(
       (r) => r.assignedGroupId === 'all-devices'
     );
 
@@ -631,8 +707,10 @@ export async function runGraphSync(
         groupMeta = await graphClient.request<RawGraphGroup>(
           `/groups/${encodeURIComponent(entraGroupId)}?$select=id,displayName,description,mail`
         );
-      } catch {
-        // Group.Read.All may be scoped; fall back to ring title cleanly
+      } catch (grpErr) {
+        warnings.push(
+          `Entra group metadata fallback used for ${entraGroupId} (${grpErr instanceof Error ? grpErr.message : 'unavailable'}).`
+        );
       }
 
       const grpRecord: DeploymentGroup = {
@@ -659,6 +737,10 @@ export async function runGraphSync(
           10
         );
         totalPages += members.pagesFetched;
+        if (members.truncated) {
+          anyTruncated = true;
+          warnings.push(`Transitive members for Entra group ${entraGroupId} exceeded page cap.`);
+        }
         for (const mem of members.items) {
           const mapping: ResolvedDeviceGroupMapping = {
             deploymentGroupId: grpRecord.id,
@@ -669,8 +751,10 @@ export async function runGraphSync(
           if (mem.deviceId) azureDeviceToGroupMapping.set(mem.deviceId.toLowerCase(), mapping);
           if (mem.id) azureDeviceToGroupMapping.set(mem.id.toLowerCase(), mapping);
         }
-      } catch {
-        // Non-fatal if transitiveMembers is unavailable
+      } catch (memErr) {
+        warnings.push(
+          `Failed reading transitiveMembers for Entra group ${entraGroupId} (${memErr instanceof Error ? memErr.message : 'error'}); devices may appear Unassigned.`
+        );
       }
       void groupKey;
     }
@@ -687,6 +771,10 @@ export async function runGraphSync(
         10
       );
       totalPages += wufbDeps.pagesFetched;
+      if (wufbDeps.truncated) {
+        anyTruncated = true;
+        warnings.push('WUfB deployments pagination reached page cap.');
+      }
       for (const dep of wufbDeps.items) {
         const entry = dep.content?.applicableContent?.[0]?.catalogEntry;
         const catalogType = entry?.['@odata.type'] || '';
@@ -742,6 +830,10 @@ export async function runGraphSync(
         5
       );
       totalPages += updatePolicies.pagesFetched;
+      if (updatePolicies.truncated) {
+        anyTruncated = true;
+        warnings.push('WUfB updatePolicies pagination reached page cap.');
+      }
       for (const up of updatePolicies.items) {
         const isAuto = Boolean(up.deploymentSettings?.contentApplicability?.offerWhileRecommendedBy?.length);
         const approvedCount = (up.complianceChanges ?? []).filter((c) => !c.isRevoked).length;
@@ -761,6 +853,7 @@ export async function runGraphSync(
         });
       }
     } catch (wufbErr) {
+      warnings.push('WUfB Deployment Service endpoint unavailable or unpermitted; core Intune sync completed.');
       await repository.recordSystemEvent(
         'warning',
         'wufb-ds-sync',
@@ -769,10 +862,13 @@ export async function runGraphSync(
       );
     }
 
-    // Deduplicate and normalize Intune devices with real Entra group + target version resolution
+    // Deduplicate and normalize Intune Windows devices with real Entra group + target version resolution
     const dedupedDeviceMap = new Map<string, ManagedWindowsDevice>();
     for (const rawDev of deviceDelta.items) {
       if (!rawDev.id || rawDev['@removed']) continue;
+      if (rawDev.operatingSystem && !rawDev.operatingSystem.toLowerCase().includes('windows')) {
+        continue;
+      }
       const aadIdLower = (rawDev.azureADDeviceId || '').toLowerCase();
       let mapping = aadIdLower ? azureDeviceToGroupMapping.get(aadIdLower) : undefined;
       if (!mapping && allDevicesFallbackRing) {
@@ -824,6 +920,7 @@ export async function runGraphSync(
     });
 
     const completedAt = new Date().toISOString();
+    const durationMs = Date.now() - startedMs;
     const job: GraphSyncJob = {
       id: jobId,
       syncType,
@@ -839,13 +936,27 @@ export async function runGraphSync(
       pagesFetched: totalPages,
       removedCount: deviceDelta.removedIds.length,
       deltaTokenSaved: Boolean(deviceDelta.deltaLink),
+      truncated: anyTruncated,
+      warnings: warnings.length > 0 ? warnings : undefined,
+      durationMs,
     };
 
+    if (warnings.length > 0) {
+      await repository.recordSystemEvent(
+        'warning',
+        'graph-sync-partial',
+        `Graph sync ${jobId} completed with ${warnings.length} reliability warning(s).`,
+        { jobId, truncated: anyTruncated, warnings }
+      );
+    }
+
     graphClient.setSyncingState(false, completedAt);
+    graphClient.recordSyncTelemetry(durationMs, warnings.length);
     await repository.recordSyncJob(job);
     return job;
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Graph synchronization failed.';
+    const durationMs = Date.now() - startedMs;
     const failedJob: GraphSyncJob = {
       id: jobId,
       syncType,
@@ -855,28 +966,36 @@ export async function runGraphSync(
       devicesSynced: 0,
       policiesSynced: 0,
       pagesFetched: 0,
+      durationMs,
+      warnings: warnings.length > 0 ? warnings : undefined,
       errorMessage: msg,
     };
     graphClient.setSyncingState(false);
+    graphClient.recordSyncTelemetry(durationMs, warnings.length);
     await repository.recordSyncJob(failedJob);
-    await repository.recordSystemEvent('error', 'graph-sync', msg, { jobId, syncType });
+    await repository.recordSystemEvent('error', 'graph-sync', msg, { jobId, syncType, warnings });
     return failedJob;
   } finally {
+    clearInterval(leaseHeartbeat);
     await repository.releaseDistributedLock(GRAPH_SYNC_LOCK_NAME, lockOwnerId).catch(() => undefined);
   }
 }
 
 export function startSyncScheduler(): void {
-  if (schedulerTimer || process.env.NODE_ENV === 'test') return;
+  if (schedulerTimer || startupTimer || process.env.NODE_ENV === 'test') return;
   const requestedMode = (process.env.INTUNE_DATA_SOURCE || 'mock').toLowerCase();
   if (requestedMode !== 'graph' || !graphClient.isEntraConfigured()) return;
 
   const intervalMin = Math.max(1, Number(process.env.SYNC_INTERVAL_MINUTES || 15));
-  setTimeout(() => {
+  startupTimer = setTimeout(() => {
+    startupTimer = null;
     runGraphSync('Initial Full').catch((err) => {
       console.error('[Initial Graph Sync Failed]', err instanceof Error ? err.message : err);
     });
   }, 1500);
+  if (typeof startupTimer.unref === 'function') {
+    startupTimer.unref();
+  }
 
   schedulerTimer = setInterval(() => {
     runGraphSync('Delta Incremental').catch((err) => {
@@ -889,6 +1008,10 @@ export function startSyncScheduler(): void {
 }
 
 export function stopSyncScheduler(): void {
+  if (startupTimer) {
+    clearTimeout(startupTimer);
+    startupTimer = null;
+  }
   if (schedulerTimer) {
     clearInterval(schedulerTimer);
     schedulerTimer = null;

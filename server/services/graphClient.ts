@@ -1,13 +1,14 @@
-import type { GraphConnectionHealth } from '../types.ts';
+import type { GraphConnectionHealth, GraphTelemetryMetrics } from '../types.ts';
 
 /**
- * Resilient Microsoft Graph API Client (Phase 2/3)
+ * Resilient Microsoft Graph API Client (R4.3 Hardened)
  * Implements:
- * - Server-side Token Cache with expiry skew protection
- * - @odata.nextLink pagination
- * - HTTP 429 Retry-After + 5xx exponential backoff
+ * - Single-flight Server-side Token Cache with expiry skew protection & 401 refresh retry
+ * - @odata.nextLink pagination with explicit truncation reporting
+ * - HTTP 429 Retry-After (seconds + RFC 7231 HTTP-date) & 5xx exponential backoff with jitter
  * - Request timeouts (AbortController)
- * - Circuit Breaker (CLOSED / OPEN / HALF_OPEN)
+ * - Circuit Breaker (CLOSED / OPEN / HALF_OPEN with single-flight probe guard)
+ * - Operational Graph telemetry counters
  */
 
 interface CachedToken {
@@ -26,11 +27,13 @@ export interface GraphRequestOptions {
 export class GraphApiError extends Error {
   status: number;
   graphCode?: string;
+  graphMessage?: string;
 
-  constructor(message: string, status: number, graphCode?: string) {
+  constructor(message: string, status: number, graphCode?: string, graphMessage?: string) {
     super(message);
     this.status = status;
     this.graphCode = graphCode;
+    this.graphMessage = graphMessage;
   }
 }
 
@@ -50,9 +53,39 @@ export function isAllowedMicrosoftGraphUrl(urlString: string): boolean {
   }
 }
 
+export function parseRetryAfterMs(headerValue: string | null, maxWaitMs = 15_000): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+
+  if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds)) {
+      return Math.min(maxWaitMs, Math.max(0, Math.round(seconds * 1000)));
+    }
+  }
+
+  const parsedDateMs = Date.parse(trimmed);
+  if (Number.isFinite(parsedDateMs)) {
+    const deltaMs = parsedDateMs - Date.now();
+    return Math.min(maxWaitMs, Math.max(0, deltaMs));
+  }
+
+  return null;
+}
+
+function computeJitteredBackoffMs(attempt: number, baseMs: number, maxMs = 10_000): number {
+  const exp = Math.min(maxMs, baseMs * 2 ** attempt);
+  const jitter = Math.round(exp * (0.15 * Math.random()));
+  return Math.min(maxMs, exp + jitter);
+}
+
 class MicrosoftGraphClient {
   private tokenCache: CachedToken | null = null;
+  private inFlightTokenPromise: Promise<string> | null = null;
+
   private circuitState: 'CLOSED' | 'OPEN' | 'HALF_OPEN' = 'CLOSED';
+  private halfOpenProbeInFlight = false;
   private consecutiveFailures = 0;
   private circuitOpenedAtMs = 0;
   private readonly failureThreshold = 3;
@@ -63,6 +96,19 @@ class MicrosoftGraphClient {
   private lastError: string | null = null;
   private lastSyncedAt: string | null = null;
   private syncing = false;
+
+  private metrics: GraphTelemetryMetrics = {
+    requestsTotal: 0,
+    retriesTotal: 0,
+    throttles429Total: 0,
+    tokenRefreshesTotal: 0,
+    unauthorizedRetriesTotal: 0,
+    circuitOpensTotal: 0,
+    errorsTotal: 0,
+    truncatedPaginationTotal: 0,
+    lastSyncDurationMs: null,
+    lastSyncWarningsCount: 0,
+  };
 
   getBaseUrl(): string {
     const configured = process.env.MICROSOFT_GRAPH_BASE_URL?.trim() || 'https://graph.microsoft.com/v1.0';
@@ -79,12 +125,7 @@ class MicrosoftGraphClient {
     return Boolean(tenantId && clientId && clientSecret);
   }
 
-  async getAccessToken(forceRefresh = false): Promise<string> {
-    const now = Date.now();
-    if (!forceRefresh && this.tokenCache && this.tokenCache.expiresAtMs - 120_000 > now) {
-      return this.tokenCache.accessToken;
-    }
-
+  private async fetchNewAccessToken(): Promise<string> {
     const tenantId = process.env.AZURE_TENANT_ID?.trim();
     const clientId = process.env.AZURE_CLIENT_ID?.trim();
     const clientSecret = process.env.AZURE_CLIENT_SECRET?.trim();
@@ -107,6 +148,7 @@ class MicrosoftGraphClient {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10_000);
     try {
+      this.metrics.tokenRefreshesTotal += 1;
       const response = await fetch(tokenUrl.toString(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -135,115 +177,201 @@ class MicrosoftGraphClient {
     }
   }
 
-  private assertCircuitAllowsCall(): void {
+  async getAccessToken(forceRefresh = false): Promise<string> {
+    const now = Date.now();
+    if (!forceRefresh && this.tokenCache && this.tokenCache.expiresAtMs - 120_000 > now) {
+      return this.tokenCache.accessToken;
+    }
+
+    if (forceRefresh) {
+      this.tokenCache = null;
+    }
+
+    if (this.inFlightTokenPromise) {
+      return this.inFlightTokenPromise;
+    }
+
+    this.inFlightTokenPromise = this.fetchNewAccessToken().finally(() => {
+      this.inFlightTokenPromise = null;
+    });
+
+    return this.inFlightTokenPromise;
+  }
+
+  private assertCircuitAllowsCall(): boolean {
     if (this.circuitState === 'OPEN') {
       if (Date.now() - this.circuitOpenedAtMs >= this.resetTimeoutMs) {
         this.circuitState = 'HALF_OPEN';
-      } else {
+        this.halfOpenProbeInFlight = true;
+        return true;
+      }
+      throw new GraphApiError(
+        'Microsoft Graph circuit breaker is OPEN due to repeated upstream failures.',
+        503,
+        'CIRCUIT_OPEN'
+      );
+    }
+
+    if (this.circuitState === 'HALF_OPEN') {
+      if (this.halfOpenProbeInFlight) {
         throw new GraphApiError(
-          'Microsoft Graph circuit breaker is OPEN due to repeated upstream failures.',
+          'Microsoft Graph circuit breaker HALF_OPEN probe is already in flight.',
           503,
           'CIRCUIT_OPEN'
         );
       }
+      this.halfOpenProbeInFlight = true;
+      return true;
     }
+
+    return false;
   }
 
   private recordSuccess(): void {
     this.consecutiveFailures = 0;
     this.circuitState = 'CLOSED';
+    this.halfOpenProbeInFlight = false;
     this.lastError = null;
   }
 
   private recordFailure(message: string): void {
+    const wasOpen = this.circuitState === 'OPEN';
+    const wasHalfOpen = this.circuitState === 'HALF_OPEN';
+    this.halfOpenProbeInFlight = false;
     this.consecutiveFailures += 1;
     this.lastError = message;
-    if (this.consecutiveFailures >= this.failureThreshold) {
+    this.metrics.errorsTotal += 1;
+    if (wasHalfOpen || this.consecutiveFailures >= this.failureThreshold) {
       this.circuitState = 'OPEN';
       this.circuitOpenedAtMs = Date.now();
+      if (!wasOpen) {
+        this.metrics.circuitOpensTotal += 1;
+      }
     }
   }
 
   async request<T = unknown>(pathOrUrl: string, options: GraphRequestOptions = {}): Promise<T> {
-    this.assertCircuitAllowsCall();
+    const claimedHalfOpenProbe = this.assertCircuitAllowsCall();
 
     const targetUrl = pathOrUrl.startsWith('https://')
       ? pathOrUrl
       : `${this.getBaseUrl()}${pathOrUrl.startsWith('/') ? '' : '/'}${pathOrUrl}`;
 
     if (!isAllowedMicrosoftGraphUrl(targetUrl)) {
+      if (claimedHalfOpenProbe) this.halfOpenProbeInFlight = false;
       throw new GraphApiError('Blocked outbound Graph URL outside Microsoft Graph allowlist.', 400);
     }
 
     const maxRetries = options.maxRetries ?? 3;
     const timeoutMs = options.timeoutMs ?? 12_000;
+    const isTestEnv = process.env.NODE_ENV === 'test';
+    const baseBackoffMs = isTestEnv ? 5 : 400;
+    let unauthorizedRetried = false;
+    let settled = false;
 
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      const token = await this.getAccessToken(attempt > 0);
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        const token = await this.getAccessToken(false);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-      try {
-        const res = await fetch(targetUrl, {
-          method: options.method ?? 'GET',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            Accept: 'application/json',
-            ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-          },
-          body: options.body ? JSON.stringify(options.body) : undefined,
-          signal: controller.signal,
-        });
+        try {
+          this.metrics.requestsTotal += 1;
+          const res = await fetch(targetUrl, {
+            method: options.method ?? 'GET',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              Accept: 'application/json',
+              ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+            },
+            body: options.body ? JSON.stringify(options.body) : undefined,
+            signal: controller.signal,
+          });
 
-        if (res.status === 429 || res.status >= 500) {
-          if (attempt < maxRetries) {
-            const retryAfterHeader = res.headers.get('Retry-After');
-            const retryAfterSec = retryAfterHeader ? Number(retryAfterHeader) : NaN;
-            const waitMs = Number.isFinite(retryAfterSec)
-              ? Math.min(15_000, retryAfterSec * 1000)
-              : Math.min(10_000, 400 * 2 ** attempt);
-            await new Promise((r) => setTimeout(r, waitMs));
+          // Handle expired/revoked cached access token once without tripping circuit breaker
+          if (res.status === 401 && !unauthorizedRetried) {
+            unauthorizedRetried = true;
+            this.tokenCache = null;
+            this.metrics.unauthorizedRetriesTotal += 1;
+            this.metrics.retriesTotal += 1;
+            await this.getAccessToken(true);
+            attempt -= 1;
             continue;
           }
-          const errMsg = `Microsoft Graph upstream error (HTTP ${res.status}).`;
-          this.recordFailure(errMsg);
-          throw new GraphApiError(errMsg, res.status);
-        }
 
-        if (!res.ok) {
-          const text = await res.text();
-          let code: string | undefined;
-          try {
-            const parsed = JSON.parse(text) as { error?: { code?: string } };
-            code = parsed.error?.code;
-          } catch {
-            // ignore non-json error
+          if (res.status === 429 || res.status >= 500) {
+            if (res.status === 429) {
+              this.metrics.throttles429Total += 1;
+            }
+            if (attempt < maxRetries) {
+              this.metrics.retriesTotal += 1;
+              const retryAfterMs = parseRetryAfterMs(res.headers.get('Retry-After'));
+              const rawWaitMs =
+                retryAfterMs !== null ? retryAfterMs : computeJitteredBackoffMs(attempt, baseBackoffMs);
+              const effectiveWaitMs = isTestEnv ? Math.min(25, rawWaitMs) : rawWaitMs;
+              if (effectiveWaitMs > 0) {
+                await new Promise((r) => setTimeout(r, effectiveWaitMs));
+              }
+              continue;
+            }
+            const errMsg = `Microsoft Graph upstream error (HTTP ${res.status}).`;
+            this.recordFailure(errMsg);
+            settled = true;
+            throw new GraphApiError(errMsg, res.status);
           }
-          const msg = `Microsoft Graph request failed (HTTP ${res.status}${code ? `: ${code}` : ''}).`;
-          if (res.status >= 500) this.recordFailure(msg);
-          throw new GraphApiError(msg, res.status, code);
-        }
 
-        this.recordSuccess();
-        if (res.status === 204) return {} as T;
-        return (await res.json()) as T;
-      } catch (err) {
-        if (err instanceof GraphApiError) throw err;
-        const msg = err instanceof Error ? err.message : 'Graph network error.';
-        if (attempt >= maxRetries) {
-          this.recordFailure(msg);
-          throw new GraphApiError(`Microsoft Graph request error: ${msg}`, 502);
+          if (!res.ok) {
+            const text = await res.text();
+            let code: string | undefined;
+            let detailMessage: string | undefined;
+            try {
+              const parsed = JSON.parse(text) as { error?: { code?: string; message?: string } };
+              code = parsed.error?.code;
+              detailMessage = typeof parsed.error?.message === 'string' ? parsed.error.message.slice(0, 300) : undefined;
+            } catch {
+              // ignore non-json error
+            }
+            const msg = `Microsoft Graph request failed (HTTP ${res.status}${code ? `: ${code}` : ''}).`;
+            this.metrics.errorsTotal += 1;
+            if (claimedHalfOpenProbe) {
+              this.halfOpenProbeInFlight = false;
+            }
+            settled = true;
+            throw new GraphApiError(msg, res.status, code, detailMessage);
+          }
+
+          this.recordSuccess();
+          settled = true;
+          if (res.status === 204) return {} as T;
+          return (await res.json()) as T;
+        } catch (err) {
+          if (err instanceof GraphApiError) throw err;
+          const msg = err instanceof Error ? err.message : 'Graph network error.';
+          if (attempt >= maxRetries) {
+            this.recordFailure(msg);
+            settled = true;
+            throw new GraphApiError(`Microsoft Graph request error: ${msg}`, 502);
+          }
+          this.metrics.retriesTotal += 1;
+          const netWaitMs = computeJitteredBackoffMs(attempt, isTestEnv ? 5 : 300);
+          await new Promise((r) => setTimeout(r, netWaitMs));
+        } finally {
+          clearTimeout(timer);
         }
-        await new Promise((r) => setTimeout(r, 300 * 2 ** attempt));
-      } finally {
-        clearTimeout(timer);
+      }
+
+      throw new GraphApiError('Microsoft Graph retry budget exhausted.', 502);
+    } finally {
+      if (claimedHalfOpenProbe && !settled) {
+        this.halfOpenProbeInFlight = false;
       }
     }
-
-    throw new GraphApiError('Microsoft Graph retry budget exhausted.', 502);
   }
 
-  async fetchAllPages<T>(path: string, maxPages = 25): Promise<{ items: T[]; pagesFetched: number }> {
+  async fetchAllPages<T>(
+    path: string,
+    maxPages = 25
+  ): Promise<{ items: T[]; pagesFetched: number; truncated: boolean; nextLink: string | null }> {
     const items: T[] = [];
     let nextUrl: string | undefined = path;
     let pagesFetched = 0;
@@ -258,13 +386,25 @@ class MicrosoftGraphClient {
       nextUrl = next && isAllowedMicrosoftGraphUrl(next) ? next : undefined;
     }
 
-    return { items, pagesFetched };
+    const truncated = Boolean(nextUrl);
+    if (truncated) {
+      this.metrics.truncatedPaginationTotal += 1;
+    }
+
+    return { items, pagesFetched, truncated, nextLink: nextUrl ?? null };
   }
 
   async fetchDeltaPages<T extends { id?: string; '@removed'?: unknown }>(
     initialOrDeltaPath: string,
     maxPages = 25
-  ): Promise<{ items: T[]; removedIds: string[]; deltaLink: string | null; pagesFetched: number }> {
+  ): Promise<{
+    items: T[];
+    removedIds: string[];
+    deltaLink: string | null;
+    pagesFetched: number;
+    truncated: boolean;
+    nextLink: string | null;
+  }> {
     const items: T[] = [];
     const removedIds: string[] = [];
     let nextUrl: string | undefined = initialOrDeltaPath;
@@ -297,7 +437,12 @@ class MicrosoftGraphClient {
       nextUrl = next && isAllowedMicrosoftGraphUrl(next) ? next : undefined;
     }
 
-    return { items, removedIds, deltaLink, pagesFetched };
+    const truncated = Boolean(nextUrl);
+    if (truncated) {
+      this.metrics.truncatedPaginationTotal += 1;
+    }
+
+    return { items, removedIds, deltaLink, pagesFetched, truncated, nextLink: nextUrl ?? null };
   }
 
   async probeConnectivity(): Promise<boolean> {
@@ -324,6 +469,15 @@ class MicrosoftGraphClient {
     if (syncedAt) this.lastSyncedAt = syncedAt;
   }
 
+  recordSyncTelemetry(durationMs: number, warningsCount: number): void {
+    this.metrics.lastSyncDurationMs = Math.max(0, Math.round(durationMs));
+    this.metrics.lastSyncWarningsCount = Math.max(0, warningsCount);
+  }
+
+  getTelemetryMetrics(): GraphTelemetryMetrics {
+    return { ...this.metrics };
+  }
+
   getHealthSnapshot(): GraphConnectionHealth {
     const configured = this.isEntraConfigured();
     const authenticated = Boolean(this.tokenCache && this.tokenCache.expiresAtMs > Date.now());
@@ -345,12 +499,32 @@ class MicrosoftGraphClient {
   // Test hook for unit testing state reset
   _resetForTest(): void {
     this.tokenCache = null;
+    this.inFlightTokenPromise = null;
     this.circuitState = 'CLOSED';
+    this.halfOpenProbeInFlight = false;
     this.consecutiveFailures = 0;
     this.circuitOpenedAtMs = 0;
     this.lastProbeAt = null;
     this.lastProbeSucceeded = false;
     this.lastError = null;
+    this.syncing = false;
+    this.metrics = {
+      requestsTotal: 0,
+      retriesTotal: 0,
+      throttles429Total: 0,
+      tokenRefreshesTotal: 0,
+      unauthorizedRetriesTotal: 0,
+      circuitOpensTotal: 0,
+      errorsTotal: 0,
+      truncatedPaginationTotal: 0,
+      lastSyncDurationMs: null,
+      lastSyncWarningsCount: 0,
+    };
+  }
+
+  // Test hook for simulating elapsed circuit open cooldown without mutating system timers
+  _setCircuitOpenedAtForTest(timestampMs: number): void {
+    this.circuitOpenedAtMs = timestampMs;
   }
 }
 

@@ -361,7 +361,23 @@ export interface GraphSyncJob {
   pagesFetched: number;
   removedCount?: number;
   deltaTokenSaved?: boolean;
+  truncated?: boolean;
+  warnings?: string[];
+  durationMs?: number;
   errorMessage?: string;
+}
+
+export interface GraphTelemetryMetrics {
+  requestsTotal: number;
+  retriesTotal: number;
+  throttles429Total: number;
+  tokenRefreshesTotal: number;
+  unauthorizedRetriesTotal: number;
+  circuitOpensTotal: number;
+  errorsTotal: number;
+  truncatedPaginationTotal: number;
+  lastSyncDurationMs: number | null;
+  lastSyncWarningsCount: number;
 }
 
 export interface GraphConnectionHealth {

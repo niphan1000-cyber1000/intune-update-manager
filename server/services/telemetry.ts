@@ -1,6 +1,8 @@
+import { graphClient } from './graphClient.ts';
+
 /**
- * Application Monitoring & Prometheus Telemetry Collector (R3.6)
- * Tracks HTTP request counts, status classes, rolling p95 latency, SLO status, RBAC denials, and Graph sync health.
+ * Application Monitoring & Prometheus Telemetry Collector (R3.6 + R4.3)
+ * Tracks HTTP request counts, status classes, rolling p95 latency, SLO status, RBAC denials, and Graph reliability metrics.
  */
 
 interface TelemetryState {
@@ -103,6 +105,7 @@ export function getTelemetrySnapshot() {
     sloHealthy,
     latencyBuckets: { ...state.latencyBuckets },
     memoryRssMb: Number((process.memoryUsage().rss / (1024 * 1024)).toFixed(1)),
+    graph: graphClient.getTelemetryMetrics(),
   };
 }
 
@@ -112,6 +115,14 @@ export function renderPrometheusMetrics(extra: {
   deviceCount: number;
 }): string {
   const snap = getTelemetrySnapshot();
+  const graphHealth = graphClient.getHealthSnapshot();
+  const circuitNumeric =
+    graphHealth.circuitBreakerState === 'OPEN'
+      ? 2
+      : graphHealth.circuitBreakerState === 'HALF_OPEN'
+        ? 1
+        : 0;
+
   const lines = [
     '# HELP intune_um_uptime_seconds Process uptime in seconds',
     '# TYPE intune_um_uptime_seconds gauge',
@@ -145,6 +156,37 @@ export function renderPrometheusMetrics(extra: {
     '# HELP intune_um_process_resident_memory_mb Process RSS memory in megabytes',
     '# TYPE intune_um_process_resident_memory_mb gauge',
     `intune_um_process_resident_memory_mb ${snap.memoryRssMb}`,
+    '# HELP intune_um_graph_requests_total Total outbound Microsoft Graph HTTP requests',
+    '# TYPE intune_um_graph_requests_total counter',
+    `intune_um_graph_requests_total ${snap.graph.requestsTotal}`,
+    '# HELP intune_um_graph_retries_total Total Microsoft Graph request retries (401/429/5xx/network)',
+    '# TYPE intune_um_graph_retries_total counter',
+    `intune_um_graph_retries_total ${snap.graph.retriesTotal}`,
+    '# HELP intune_um_graph_throttles_429_total Total Microsoft Graph HTTP 429 throttling responses',
+    '# TYPE intune_um_graph_throttles_429_total counter',
+    `intune_um_graph_throttles_429_total ${snap.graph.throttles429Total}`,
+    '# HELP intune_um_graph_token_refreshes_total Total Entra ID client_credentials token acquisitions',
+    '# TYPE intune_um_graph_token_refreshes_total counter',
+    `intune_um_graph_token_refreshes_total ${snap.graph.tokenRefreshesTotal}`,
+    '# HELP intune_um_graph_circuit_opens_total Total Microsoft Graph circuit breaker open transitions',
+    '# TYPE intune_um_graph_circuit_opens_total counter',
+    `intune_um_graph_circuit_opens_total ${snap.graph.circuitOpensTotal}`,
+    '# HELP intune_um_graph_errors_total Total failed Microsoft Graph requests',
+    '# TYPE intune_um_graph_errors_total counter',
+    `intune_um_graph_errors_total ${snap.graph.errorsTotal}`,
+    '# HELP intune_um_graph_truncated_pages_total Total paginated Graph queries stopped at page cap',
+    '# TYPE intune_um_graph_truncated_pages_total counter',
+    `intune_um_graph_truncated_pages_total ${snap.graph.truncatedPaginationTotal}`,
+    '# HELP intune_um_graph_circuit_breaker_state Graph circuit breaker state (0=CLOSED, 1=HALF_OPEN, 2=OPEN)',
+    '# TYPE intune_um_graph_circuit_breaker_state gauge',
+    `intune_um_graph_circuit_breaker_state ${circuitNumeric}`,
+    ...(snap.graph.lastSyncDurationMs !== null
+      ? [
+          '# HELP intune_um_graph_last_sync_duration_ms Duration of last Graph sync run in ms',
+          '# TYPE intune_um_graph_last_sync_duration_ms gauge',
+          `intune_um_graph_last_sync_duration_ms ${snap.graph.lastSyncDurationMs}`,
+        ]
+      : []),
   ];
   return `${lines.join('\n')}\n`;
 }
