@@ -8,7 +8,6 @@ on:
 
 permissions:
   contents: read
-  security-events: write
 
 jobs:
   quality-e2e-and-load:
@@ -58,11 +57,13 @@ jobs:
       - name: Run SAST, secret-leak, container & dependency audit scan
         run: bash scripts/security-scan.sh
 
-      - name: Run Trivy filesystem vulnerability & misconfig scan
-        uses: aquasecurity/trivy-action@0.28.0
+      - name: Run Trivy filesystem vulnerability & secret scan
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: 'fs'
           scan-ref: '.'
+          scanners: 'vuln,secret'
+          skip-dirs: 'node_modules,dist,.git,tests'
           severity: 'HIGH,CRITICAL'
           ignore-unfixed: true
           exit-code: '1'
@@ -72,7 +73,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: '1.9.8'
           terraform_wrapper: false
@@ -81,7 +82,7 @@ jobs:
         run: bash scripts/terraform-gate.sh infra/terraform
 
       - name: Run Trivy IaC security scan on Terraform
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: 'config'
           scan-ref: 'infra/terraform'
@@ -98,7 +99,7 @@ jobs:
         run: docker build --target runtime -t intune-update-manager:ci .
 
       - name: Scan built container image with Trivy
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: 'intune-update-manager:ci'
           severity: 'CRITICAL'

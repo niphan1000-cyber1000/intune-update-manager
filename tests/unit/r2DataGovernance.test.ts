@@ -324,7 +324,8 @@ describe('R2 Data Governance Suite (R2.1 – R2.5)', () => {
 
     expect(tfMain).toContain('azurerm_storage_account');
     expect(tfMain).toContain('container_access_type = "private"');
-    expect(tfMain).toContain('https_traffic_only_enabled      = true');
+    expect(tfMain).toMatch(/https_traffic_only_enabled\s+=\s+true/);
+    expect(tfMain).toMatch(/public_network_access_enabled\s+=\s+false/);
     expect(tfMain).toContain('Storage Blob Data Contributor');
   });
 

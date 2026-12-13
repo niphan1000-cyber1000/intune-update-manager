@@ -38,8 +38,11 @@ else
       ["azurerm provider", /provider\s+"azurerm"/],
       ["TLS secure transport ON", /require_secure_transport/],
       ["Key Vault RBAC enabled", /rbac_authorization_enabled\s*=\s*true/],
+      ["Key Vault network ACL Deny", /network_acls\s*\{[\s\S]*default_action\s*=\s*"Deny"/],
       ["No insecure Container App ingress", /allow_insecure_connections\s*=\s*false/],
       ["Storage HTTPS only", /https_traffic_only_enabled\s*=\s*true/],
+      ["Storage public network access disabled", /public_network_access_enabled\s*=\s*false/],
+      ["Storage network rules Deny", /network_rules\s*\{[\s\S]*default_action\s*=\s*"Deny"/],
       ["Private DR backup container", /container_access_type\s*=\s*"private"/],
       ["Monitor Action Group", /resource\s+"azurerm_monitor_action_group"\s+"ops"/],
     ];

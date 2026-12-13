@@ -20,6 +20,8 @@ describe('R3 Release Engineering Suite (R3.1 – R3.6)', () => {
     expect(combined).toContain('azurerm_container_app');
     expect(combined).toContain('azurerm_storage_account');
     expect(combined).toContain('azurerm_monitor_action_group');
+    expect(combined).toContain('network_acls');
+    expect(combined).toContain('network_rules');
     expect(combined).not.toMatch(/google_|hashicorp\/google/);
   });
 
@@ -29,6 +31,7 @@ describe('R3 Release Engineering Suite (R3.1 – R3.6)', () => {
 
     expect(dockerfile).toContain('USER node');
     expect(dockerfile).toContain('HEALTHCHECK');
+    expect(dockerfile).toContain('apk --no-cache upgrade');
     expect(scanScript).toContain('dangerouslySetInnerHTML');
     expect(scanScript).toContain('VITE_');
     expect(scanScript).toContain('audit --audit-level=high');
@@ -58,7 +61,7 @@ describe('R3 Release Engineering Suite (R3.1 – R3.6)', () => {
     expect(ciYml).toContain('security-scanning');
     expect(ciYml).toContain('terraform-quality-gate');
     expect(ciYml).toContain('container-verification');
-    expect(ciYml).toContain('aquasecurity/trivy-action');
+    expect(ciYml).toContain('aquasecurity/trivy-action@v0.36.0');
 
     expect(deployYml).toContain('azure/login@v2');
     expect(deployYml).toContain('id-token: write');

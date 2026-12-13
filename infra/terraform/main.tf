@@ -48,6 +48,11 @@ resource "azurerm_key_vault" "secrets" {
   purge_protection_enabled    = var.environment == "production"
   soft_delete_retention_days  = 30
   enabled_for_disk_encryption = false
+
+  network_acls {
+    default_action = "Deny"
+    bypass         = "AzureServices"
+  }
 }
 
 # Managed PostgreSQL 16 Flexible Server with automated backups & TLS enforcement
@@ -211,14 +216,22 @@ resource "azurerm_role_assignment" "app_kv_secrets_user" {
 
 # Encrypted Azure Storage Account for DR PostgreSQL Backups & Cold Audit Archives (R2.3 / R2.4)
 resource "azurerm_storage_account" "dr_backups" {
-  name                            = substr(lower("stintuneum${var.environment == "production" ? "prod" : "stg"}${var.resource_suffix}"), 0, 24)
-  resource_group_name             = azurerm_resource_group.main.name
-  location                        = azurerm_resource_group.main.location
-  account_tier                    = "Standard"
-  account_replication_type        = var.environment == "production" ? "GRS" : "LRS"
-  https_traffic_only_enabled      = true
-  min_tls_version                 = "TLS1_2"
-  allow_nested_items_to_be_public = false
+  name                              = substr(lower("stintuneum${var.environment == "production" ? "prod" : "stg"}${var.resource_suffix}"), 0, 24)
+  resource_group_name               = azurerm_resource_group.main.name
+  location                          = azurerm_resource_group.main.location
+  account_tier                      = "Standard"
+  account_replication_type          = var.environment == "production" ? "GRS" : "LRS"
+  https_traffic_only_enabled        = true
+  min_tls_version                   = "TLS1_2"
+  allow_nested_items_to_be_public   = false
+  public_network_access_enabled     = false
+  shared_access_key_enabled         = false
+  infrastructure_encryption_enabled = true
+
+  network_rules {
+    default_action = "Deny"
+    bypass         = ["AzureServices"]
+  }
 
   blob_properties {
     versioning_enabled = true

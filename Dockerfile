@@ -12,6 +12,8 @@ RUN bun run build
 FROM node:22-alpine AS runtime
 WORKDIR /app
 
+RUN apk --no-cache upgrade
+
 ENV NODE_ENV=production
 ENV PORT=3000
 
