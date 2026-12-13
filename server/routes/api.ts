@@ -25,6 +25,11 @@ import {
   type AuthenticatedRequest,
 } from '../middleware/auth.ts';
 import {
+  checkLockoutStatus,
+  recordAuthFailure,
+  recordAuthSuccess,
+} from '../middleware/bruteForce.ts';
+import {
   acknowledgeNotificationSchema,
   approveChangeRequestSchema,
   breakGlassApproveSchema,
@@ -437,6 +442,19 @@ apiRouter.post('/auth/elevate', requireAuth, async (req: AuthenticatedRequest, r
     return;
   }
 
+  const clientIp = getTrustedClientIp(req);
+  const lockoutKey = `elevate:${clientIp}:${req.sessionUser?.email || 'anonymous'}`;
+  const lockout = checkLockoutStatus(lockoutKey);
+  if (lockout.isLocked) {
+    res.setHeader('Retry-After', String(lockout.retryAfterSeconds));
+    res.status(429).json({
+      error: `Too many failed passcode elevation attempts. Locked out for ${lockout.retryAfterSeconds} seconds.`,
+      code: 'AUTH_LOCKED_OUT',
+      retryAfterSeconds: lockout.retryAfterSeconds,
+    });
+    return;
+  }
+
   const data = parseBody(elevateSessionSchema, req, res);
   if (!data) return;
 
@@ -457,16 +475,34 @@ apiRouter.post('/auth/elevate', requireAuth, async (req: AuthenticatedRequest, r
   }
 
   if (!verified) {
+    const failRes = await recordAuthFailure(lockoutKey, {
+      ip: clientIp,
+      email: req.sessionUser?.email,
+      endpoint: '/api/auth/elevate',
+    });
     await appendAuditLog(req, {
       action: 'Failed Sandbox Admin Elevation',
       targetType: 'Authentication',
       targetName: req.sessionUser?.email || 'unknown',
       result: 'Denied (RBAC)',
-      details: 'Invalid sandbox administrator passcode provided.',
+      details: failRes.isLocked
+        ? `Invalid passcode; account/IP locked out for ${failRes.retryAfterSeconds}s after repeated failures.`
+        : `Invalid sandbox administrator passcode provided (${failRes.remainingAttempts} attempts remaining).`,
     });
+    if (failRes.isLocked) {
+      res.setHeader('Retry-After', String(failRes.retryAfterSeconds));
+      res.status(429).json({
+        error: `Too many failed elevation attempts. Locked out for ${failRes.retryAfterSeconds} seconds.`,
+        code: 'AUTH_LOCKED_OUT',
+        retryAfterSeconds: failRes.retryAfterSeconds,
+      });
+      return;
+    }
     res.status(403).json({ error: 'Invalid sandbox administrator passcode.' });
     return;
   }
+
+  recordAuthSuccess(lockoutKey);
 
   const members = await repository.listRbacMembers();
   const targetMember =
@@ -1468,23 +1504,53 @@ apiRouter.post(
       return;
     }
 
+    const clientIp = getTrustedClientIp(req);
+    const bgLockoutKey = `break-glass:${clientIp}:${req.sessionUser?.email || 'admin'}`;
+    const bgLockout = checkLockoutStatus(bgLockoutKey);
+    if (bgLockout.isLocked) {
+      res.setHeader('Retry-After', String(bgLockout.retryAfterSeconds));
+      res.status(429).json({
+        error: `Break-glass emergency override locked out due to repeated failed attempts. Retry in ${bgLockout.retryAfterSeconds}s.`,
+        code: 'AUTH_LOCKED_OUT',
+        retryAfterSeconds: bgLockout.retryAfterSeconds,
+      });
+      return;
+    }
+
     const configuredPassphrase = process.env.BREAK_GLASS_PASSPHRASE?.trim();
     if (configuredPassphrase) {
       const provided = parsed.breakGlassPassphrase ?? '';
       if (!provided || !verifyPlaintextSecretConstantTime(provided, configuredPassphrase)) {
+        const failRes = await recordAuthFailure(bgLockoutKey, {
+          ip: clientIp,
+          email: req.sessionUser?.email,
+          endpoint: '/api/change-requests/break-glass-approve',
+        });
         await appendAuditLog(req, {
           action: 'Denied Break-Glass Emergency Override',
           targetType: 'Update Ring',
           targetName: crId,
           result: 'Denied (RBAC)',
-          details: `Invalid or missing break-glass emergency passphrase for incident ${parsed.incidentTicket}.`,
+          details: failRes.isLocked
+            ? `Invalid break-glass passphrase; locked out for ${failRes.retryAfterSeconds}s.`
+            : `Invalid or missing break-glass emergency passphrase for incident ${parsed.incidentTicket} (${failRes.remainingAttempts} attempts remaining).`,
         });
+        if (failRes.isLocked) {
+          res.setHeader('Retry-After', String(failRes.retryAfterSeconds));
+          res.status(429).json({
+            error: `Break-glass override locked out for ${failRes.retryAfterSeconds}s after repeated failures.`,
+            code: 'AUTH_LOCKED_OUT',
+            retryAfterSeconds: failRes.retryAfterSeconds,
+          });
+          return;
+        }
         res.status(403).json({
           error: 'Invalid or missing BREAK_GLASS_PASSPHRASE credential.',
           code: 'BREAK_GLASS_PASSPHRASE_INVALID',
         });
         return;
       }
+      recordAuthSuccess(bgLockoutKey);
     }
 
     const lockName = `cr-mutation:${crId}`;
@@ -2334,7 +2400,7 @@ async function buildReportRows(
 
 export function escapeCsvCell(value: string | number): string {
   const str = String(value ?? '');
-  const neutralized = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  const neutralized = /^[=+\-@\t\r|%]/.test(str) ? `'${str}` : str;
   if (/[",\n\r]/.test(neutralized)) {
     return `"${neutralized.replace(/"/g, '""')}"`;
   }

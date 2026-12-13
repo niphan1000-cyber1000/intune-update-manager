@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import type { Pool, PoolClient } from 'pg';
 import { isLiveGraphModeRequested, isProductionEnvironment } from '../config/envValidation.ts';
+import { redactSensitiveData, sanitizeLogString } from '../services/sanitizer.ts';
 import {
   computeDeviceDistributionMetrics,
   detectConflictsOnPolicies,
@@ -707,9 +708,11 @@ export const repository = {
     const pool = getPool();
     if (!pool) return;
     try {
+      const sanitizedMessage = sanitizeLogString(message);
+      const sanitizedMetadata = metadata ? redactSensitiveData(metadata) : null;
       await pool.query(
         `INSERT INTO system_events (severity, category, message, metadata) VALUES ($1,$2,$3,$4::jsonb)`,
-        [severity, category, message, metadata ? JSON.stringify(metadata) : null]
+        [severity, category, sanitizedMessage, sanitizedMetadata ? JSON.stringify(sanitizedMetadata) : null]
       );
     } catch {
       // non-fatal observability log

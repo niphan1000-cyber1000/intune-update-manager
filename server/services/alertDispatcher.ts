@@ -21,32 +21,76 @@ export function isAllowedWebhookUrl(urlString: string): boolean {
   try {
     const parsed = new URL(urlString);
     if (parsed.protocol !== 'https:') return false;
+
+    // Enforce standard HTTPS port (443 or default empty)
+    if (parsed.port && parsed.port !== '443') return false;
+
     const host = parsed.hostname.toLowerCase();
     if (!host) return false;
 
-    // Block localhost, IPv6 loopback/ULA, and link-local / cloud metadata addresses
+    // Block non-FQDN, cloud metadata, and internal organizational TLDs
     if (
       host === 'localhost' ||
+      host === 'metadata.google.internal' ||
+      host === 'instance-data' ||
       host.endsWith('.local') ||
-      host === '::1' ||
-      host === '[::1]' ||
-      host === '0.0.0.0' ||
-      host.startsWith('127.') ||
-      host.startsWith('169.254.') ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      host.startsWith('fe80:') ||
-      host.startsWith('fc') ||
-      host.startsWith('fd')
+      host.endsWith('.internal') ||
+      host.endsWith('.intranet') ||
+      host.endsWith('.corp') ||
+      host.endsWith('.lan') ||
+      host.endsWith('.home.arpa')
     ) {
       return false;
     }
 
-    // Block 172.16.0.0/12 private range
+    // Block IPv6 loopback, unspecified, link-local, and ULA addresses
+    if (
+      host === '::1' ||
+      host === '[::1]' ||
+      host === '0.0.0.0' ||
+      host.startsWith('fe80:') ||
+      host.startsWith('[fe80:') ||
+      host.startsWith('fc') ||
+      host.startsWith('[fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('[fd')
+    ) {
+      return false;
+    }
+
+    // Block IPv4-mapped IPv6 addresses (e.g., ::ffff:127.0.0.1)
+    if (host.includes('::ffff:')) {
+      return false;
+    }
+
+    // Block hex, octal, and decimal integer IP evasion formats (e.g., 0177.0.0.1, 0x7f.0.0.1, 2130706433)
+    if (/^(0x[0-9a-f]+|\d+)$/i.test(host) || /(^|\.)0[0-7]+(\.|$)/.test(host) || /(^|\.)0x[0-9a-f]+(\.|$)/i.test(host)) {
+      return false;
+    }
+
+    // Block loopback, link-local / cloud metadata (169.254.169.254), and RFC1918 private IPv4 ranges
+    if (
+      host.startsWith('127.') ||
+      host.startsWith('169.254.') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      host.startsWith('0.')
+    ) {
+      return false;
+    }
+
+    // Block 172.16.0.0/12 private range (172.16.0.0 - 172.31.255.255)
     const match172 = /^172\.(\d+)\./.exec(host);
     if (match172) {
       const octet = Number(match172[1]);
       if (octet >= 16 && octet <= 31) return false;
+    }
+
+    // Block carrier-grade NAT (100.64.0.0/10)
+    const match100 = /^100\.(\d+)\./.exec(host);
+    if (match100) {
+      const octet = Number(match100[1]);
+      if (octet >= 64 && octet <= 127) return false;
     }
 
     return true;

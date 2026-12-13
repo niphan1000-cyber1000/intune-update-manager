@@ -16,7 +16,7 @@ function escapeXml(value: string): string {
 }
 
 function neutralizeFormula(value: string): string {
-  return /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  return /^[=+\-@\t\r|%]/.test(value) ? `'${value}` : value;
 }
 
 function columnLetter(index: number): string {

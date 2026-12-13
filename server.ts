@@ -44,8 +44,20 @@ export function createApiApp() {
       crossOriginResourcePolicy: false,
       originAgentCluster: isProduction,
       hsts: isProduction ? undefined : false,
+      referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
+      noSniff: true,
     })
   );
+
+  // Enterprise API Cache-Control & Permissions-Policy: prevent browser/proxy caching of confidential compliance and device data
+  app.use('/api', (_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+    next();
+  });
 
   app.use(express.json({ limit: '1mb' }));
 
