@@ -25,6 +25,14 @@ import { recordHttpTelemetry, renderPrometheusMetrics } from './server/services/
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+let serverDraining = false;
+export function isServerDraining(): boolean {
+  return serverDraining;
+}
+export function setServerDraining(value: boolean): void {
+  serverDraining = value;
+}
+
 export function createApiApp() {
   const app = express();
   const isProduction = process.env.NODE_ENV === 'production';
@@ -105,6 +113,16 @@ export function createApiApp() {
   });
 
   app.get('/api/health/ready', async (_req, res) => {
+    if (isServerDraining()) {
+      res.status(503).json({
+        status: 'draining',
+        message: 'Server is terminating and draining active connections',
+        uptimeSeconds: Math.floor(process.uptime()),
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
     const prod = isProductionEnvironment();
     const db = await verifyDatabaseHealth();
     const configValidation = validateRuntimeConfiguration();
@@ -112,6 +130,12 @@ export function createApiApp() {
     const secretReady = !prod || isSessionSecretValidForProduction();
     const configReady = !prod || configValidation.valid;
     const ready = dbReady && secretReady && configReady;
+
+    const diagnostics: string[] = [];
+    if (!dbReady) diagnostics.push(`Database not ready: ${db.error || 'unhealthy'}`);
+    if (!secretReady) diagnostics.push('Session secret is insecure or default');
+    if (!configReady) diagnostics.push(`Invalid runtime configuration: ${configValidation.errors.length} errors`);
+
     res.status(ready ? 200 : 503).json({
       status: ready ? 'ready' : 'not_ready',
       databaseConfigured: db.configured,
@@ -119,6 +143,8 @@ export function createApiApp() {
       sessionSecretReady: secretReady,
       configValid: configReady,
       configErrorCount: configValidation.errors.length,
+      uptimeSeconds: Math.floor(process.uptime()),
+      diagnostics: ready ? [] : diagnostics,
       timestamp: new Date().toISOString(),
     });
   });
@@ -393,15 +419,75 @@ export class ErrorOverlay {}
     );
   });
 
-  const shutdown = async () => {
-    stopSyncScheduler();
-    server.close(async () => {
+  let isShuttingDown = false;
+  const shutdown = async (signal: string) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    setServerDraining(true);
+
+    console.log(
+      JSON.stringify({
+        level: 'info',
+        service: 'intune-update-manager',
+        message: `Received ${signal}. Commencing graceful server shutdown...`,
+        timestamp: new Date().toISOString(),
+      })
+    );
+
+    const forceKillTimer = setTimeout(() => {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          service: 'intune-update-manager',
+          message: 'Graceful shutdown timed out after 10s. Forcing exit.',
+          timestamp: new Date().toISOString(),
+        })
+      );
+      process.exit(1);
+    }, 10_000);
+    forceKillTimer.unref();
+
+    try {
+      stopSyncScheduler();
+      if (typeof (server as any).closeIdleConnections === 'function') {
+        (server as any).closeIdleConnections();
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+
       await closePool();
+
+      console.log(
+        JSON.stringify({
+          level: 'info',
+          service: 'intune-update-manager',
+          message: 'Server and database connections drained successfully. Process exiting.',
+          timestamp: new Date().toISOString(),
+        })
+      );
+      clearTimeout(forceKillTimer);
       process.exit(0);
-    });
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          service: 'intune-update-manager',
+          message: 'Error during graceful shutdown',
+          error: (err as Error)?.message,
+          timestamp: new Date().toISOString(),
+        })
+      );
+      process.exit(1);
+    }
   };
-  process.on('SIGTERM', shutdown);
-  process.on('SIGINT', shutdown);
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 // Start HTTP server only when executed directly (allows Supertest to import createApiApp cleanly)

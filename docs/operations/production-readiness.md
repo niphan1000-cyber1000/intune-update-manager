@@ -1,0 +1,160 @@
+# Intune Update Manager — Production Readiness & Operations Runbook
+
+**Version:** 1.0.0 (Production Release Candidate)  
+**Target Environment:** Microsoft Azure (Container Apps, PostgreSQL Flexible Server, Azure Key Vault)  
+**Authoritative Upstream:** Microsoft Intune via Microsoft Graph API  
+
+---
+
+## 1. Executive Architecture Overview
+
+```
+                      +---------------------------------------+
+                      |       Azure Front Door / CDN          |
+                      |   (TLS 1.3 Termination, WAF Policies) |
+                      +-------------------+-------------------+
+                                          |
+                                          v
+                      +---------------------------------------+
+                      |         Azure Container Apps          |
+                      |  (Node.js 22 Alpine, Non-Root USER)   |
+                      |  - Single-Origin React SPA + Express  |
+                      |  - Ephemeral Pods with Rolling Deploy |
+                      +---------+-------------------+---------+
+                                |                   |
+           +--------------------+                   +--------------------+
+           | Private DNS VNet Link                                       | HTTPS Outbound
+           v                                                             v
++-----------------------------+                             +-----------------------------+
+| Azure Database for Postgres |                             | Microsoft Graph REST API    |
+| (Flexible Server 16, HA)    |                             | (Throttled, Retried, CB)   |
+| - Private Subnet Delegation |                             | - Device Management         |
+| - SSL/TLS require_secure    |                             | - Update Ring Policies      |
+| - 30-Day Automated Backups  |                             | - Compliance Telemetry      |
++-----------------------------+                             +-----------------------------+
+```
+
+---
+
+## 2. Production Pre-Flight Checklist
+
+Before tagging or deploying any image to Azure Container Registry (ACR) or deploying an Azure Container Apps revision, the release pipeline must execute:
+
+```bash
+npm run production:gate
+```
+
+This enforces the following 8 Quality Gates:
+
+| Gate | Name | Criteria | Failure Action |
+|---|---|---|---|
+| **1** | Static SAST & Secret Scan | Zero committed private keys, zero `VITE_` private leaks, zero `dangerouslySetInnerHTML`/`eval` | Pipeline aborted immediately |
+| **2** | TypeScript Strict Compile | `tsc --noEmit` returns exit code 0 | Pipeline aborted |
+| **3** | Automated Regression Suite | 71+ Unit, Integration, and E2E Vitest tests pass with 0 failures | Pipeline aborted |
+| **4** | High-Concurrency SLA Benchmark | 300 requests across 20 concurrent connections: p95 < 500ms, 0% error rate | Pipeline aborted |
+| **5** | Production Artifact Build | Vite SPA (`dist/index.html`) + esbuild server bundle (`server.mjs`) compiled | Pipeline aborted |
+| **6** | Terraform Azure IaC Gate | HCL validation, Private Endpoints, Key Vault RBAC, storage deny ACLs | Pipeline aborted |
+| **7** | DR Authenticated Cryptography | AES-256-GCM + scrypt (N=32768) encryption, decryption, and tamper rejection | Pipeline aborted |
+| **8** | Container & Runtime Hardening | `USER node`, package managers removed from runtime stage, valid `.env.example` | Pipeline aborted |
+
+---
+
+## 3. Zero-Mock Production Safety Guarantee
+
+In `NODE_ENV=production`, the application strictly enforces:
+
+1. **No In-Memory Fallbacks:**
+   - If `DATABASE_URL` is missing, unconfigured, or cannot reach PostgreSQL, the server aborts startup immediately with a non-zero exit code.
+   - In-memory mock repositories and synthetic device generators are disabled.
+2. **Mandatory Secure Session Secret:**
+   - Default or preview session secrets (e.g., `dev-insecure-secret`, `change-me`, `development-secret`) are rejected on startup.
+   - `SESSION_SECRET` must contain at least 32 cryptographically random bytes.
+3. **Strict HTTPS & Origin Binding:**
+   - `APP_URL` must use `https://`.
+   - `TRUST_PROXY_HOPS` must be set to match the Azure ingress architecture.
+4. **Mandatory Entra ID Credentials:**
+   - `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and `AZURE_CLIENT_SECRET` must be set.
+
+---
+
+## 4. Azure Key Vault & Secrets Matrix
+
+All production secrets are stored in Azure Key Vault and injected into Azure Container Apps via Key Vault secret references (`key_vault_secret_id`):
+
+| Variable Name | Description | Key Vault Secret Name | Rotation Cadence | Generation / Example |
+|---|---|---|---|---|
+| `DATABASE_URL` | PostgreSQL connection string | `intune-um-database-url` | 90 days | `postgres://user:pass@psql-server.postgres.database.azure.com:5432/intune_um?sslmode=require` |
+| `SESSION_SECRET` | Cookie HMAC signing key | `intune-um-session-secret` | 90 days | `openssl rand -hex 32` |
+| `BACKUP_ENCRYPTION_KEY` | AES-256-GCM DR backup key | `intune-um-backup-key` | 180 days | `openssl rand -base64 36` |
+| `METRICS_SCRAPE_TOKEN` | Bearer token for Prometheus | `intune-um-metrics-token` | 180 days | `openssl rand -hex 24` |
+| `ALERT_WEBHOOK_URL` | Enterprise SIEM alert webhook | `intune-um-alert-webhook` | On change | `https://siem.corp.domain/webhook/intune-um` |
+| `AZURE_CLIENT_SECRET` | Entra ID App registration secret | `intune-um-azure-client-secret` | 180 days | Microsoft Entra Admin Center |
+
+---
+
+## 5. Health Probes & Zero-Downtime Deployment
+
+Azure Container Apps must be configured with the following probe specifications:
+
+### 5.1 Liveness Probe (`/api/health/live`)
+- **Type:** HTTP GET `/api/health/live`
+- **Initial Delay:** 10 seconds
+- **Period:** 15 seconds
+- **Timeout:** 3 seconds
+- **Success Criteria:** HTTP 200 `{ "status": "alive" }`
+
+### 5.2 Readiness Probe (`/api/health/ready`)
+- **Type:** HTTP GET `/api/health/ready`
+- **Initial Delay:** 5 seconds
+- **Period:** 10 seconds
+- **Timeout:** 5 seconds
+- **Failure Threshold:** 3
+- **Behavior:**
+  - Returns HTTP 200 only when PostgreSQL is healthy, runtime configuration is valid, and session secrets meet production entropy standards.
+  - Returns HTTP 503 during startup until migrations finish, during database connectivity degradation, and during graceful shutdown draining.
+
+### 5.3 Graceful Shutdown Draining
+When Azure Container Apps issues a `SIGTERM`:
+1. Server marks itself as draining (`isServerDraining = true`), causing immediate HTTP 503 on `/api/health/ready` so Azure ingress stops routing new requests.
+2. Background sync worker scheduler is stopped (`stopSyncScheduler()`).
+3. Active idle keep-alive connections are closed (`server.closeIdleConnections()`).
+4. In-flight requests are allowed to complete.
+5. Database connection pool is closed cleanly (`await closePool()`).
+6. A bounded 10-second timer ensures the process does not hang indefinitely.
+
+---
+
+## 6. Incident Response & Troubleshooting
+
+### 6.1 Microsoft Graph 429 Throttling / Circuit Breaker Active
+- **Symptom:** Graph calls fail, circuit breaker enters `OPEN` state, alert webhook dispatched.
+- **Verification:** Query `GET /api/system/telemetry` or check Prometheus metric `intune_um_circuit_breaker_tripped_total`.
+- **Mitigation:**
+  - The system automatically parses RFC 7231 / numeric `Retry-After` headers and pauses requests.
+  - Check if sync interval is set too aggressively in `SystemSettings` (minimum recommended: 300 seconds).
+
+### 6.2 Anti-Brute-Force Lockout Triggered
+- **Symptom:** Admin elevation or break-glass approval returns HTTP 429 with `ACCOUNT_LOCKED_OUT`.
+- **Mitigation:**
+  - Account/IP is locked out for 15 minutes after 5 consecutive failures.
+  - Review `system_events` for event type `SECURITY_LOCKOUT`.
+  - Check SIEM alert log for possible credential stuffing or unauthorized break-glass attempts.
+
+### 6.3 Database Migration / Checksum Mismatch
+- **Symptom:** Server startup fails with `[Database Migration Error] Migration checksum mismatch`.
+- **Root Cause:** A historical migration file (`server/db/migrations/00*.sql`) was altered after being applied to production.
+- **Remediation:** Never modify applied migrations. Revert the file and create a new sequential migration `004_*.sql`.
+
+---
+
+## 7. Compliance, RBAC & Audit Trail
+
+- **Role-Based Access Control:**
+  - `Global Update Administrator`: Full control, settings mutation, dual-control approval, cold archive retention.
+  - `Intune Policy Operator`: Change request creation, policy editing, sync trigger.
+  - `Security Auditor`: Read-only access to policies, rings, and audit logs.
+- **Immutable Dual-Control:**
+  - Self-approval is rejected (`CANNOT_APPROVE_OWN_CHANGE_REQUEST`).
+  - Emergency break-glass approval requires a dedicated passphrase (`DEMO_ADMIN_PASSCODE` in staging, Key Vault secret in prod), justification, and dispatches a high-priority operational alert.
+- **Export Sanitization:**
+  - All CSV and Excel exports are sanitized against formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`, `|`, `%`).
