@@ -12,7 +12,7 @@ resource "azurerm_monitor_action_group" "ops" {
   }
 
   dynamic "webhook_receiver" {
-    for_each = var.alert_webhook_uri != "" ? [1] : []
+    for_each = nonsensitive(var.alert_webhook_uri != "") ? toset(["siem-webhook"]) : toset([])
     content {
       name                    = "siem-webhook"
       service_uri             = var.alert_webhook_uri

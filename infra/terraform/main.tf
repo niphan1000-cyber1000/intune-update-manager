@@ -70,7 +70,7 @@ resource "azurerm_postgresql_flexible_server" "postgres" {
   public_network_access_enabled = var.allow_public_postgres_access
 
   dynamic "high_availability" {
-    for_each = var.environment == "production" ? [1] : []
+    for_each = var.environment == "production" ? toset(["zone-redundant"]) : toset([])
     content {
       mode = "ZoneRedundant"
     }

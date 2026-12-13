@@ -49,6 +49,9 @@ else
     for (const [label, re] of checks) {
       if (!re.test(combined)) throw new Error("Missing Terraform baseline rule: " + label);
     }
+    if (/for_each\s*=\s*[^\n]*\[\s*1\s*\]/.test(combined)) {
+      throw new Error("Invalid dynamic for_each using numeric list literal [1]; use toset(...) instead");
+    }
     console.log("[Terraform Gate] Static HCL baseline verification PASSED (" + files.length + " files).");
   ' "${TF_DIR}"
 fi
