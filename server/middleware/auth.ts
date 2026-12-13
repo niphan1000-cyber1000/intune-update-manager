@@ -255,7 +255,17 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
     return;
   }
 
-  req.sessionUser = record.user;
+  let effectiveUser = record.user;
+  const directoryMember = await repository.findRbacMemberByIdentity(record.user.id, record.user.email);
+  if (directoryMember && directoryMember.role !== record.user.role) {
+    effectiveUser = {
+      ...record.user,
+      role: directoryMember.role,
+      scopes: ROLE_SCOPES[directoryMember.role],
+    };
+  }
+
+  req.sessionUser = effectiveUser;
   req.sessionToken = token;
   req.usedCookieAuth = fromCookie;
   next();
@@ -271,6 +281,24 @@ export function requireRole(allowedRoles: AdminRole[]) {
     if (!allowedRoles.includes(user.role)) {
       res.status(403).json({
         error: `Insufficient RBAC privileges. Required role: ${allowedRoles.join(' or ')}. Current role: ${user.role}.`,
+      });
+      return;
+    }
+    next();
+  };
+}
+
+export function requireScope(requiredScope: string) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+    const user = req.sessionUser;
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    if (!Array.isArray(user.scopes) || !user.scopes.includes(requiredScope)) {
+      res.status(403).json({
+        error: `Insufficient Graph permission scope. Required scope: ${requiredScope}.`,
+        code: 'INSUFFICIENT_SCOPE',
       });
       return;
     }

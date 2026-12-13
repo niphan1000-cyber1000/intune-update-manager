@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { repository } from '../db/repository.ts';
 import type { AdminRole } from '../types.ts';
+import { graphClient } from './graphClient.ts';
 
 /**
  * Single-Tenant Microsoft Entra ID OIDC Authorization Code + PKCE Flow
@@ -148,14 +149,108 @@ export async function exchangeAndVerifyEntraCallback(code: string, state: string
       throw new Error('Verified Entra ID token missing required identity claims.');
     }
 
+    const role = mapEntraClaimsToRole(payload.roles, payload.groups);
+    await repository.upsertEntraRbacMember({
+      oid,
+      displayName: name,
+      email,
+      role,
+      syncSource: 'Entra OIDC',
+    });
+
     return {
       oid,
       name,
       email,
       tenantId,
-      role: mapEntraClaimsToRole(payload.roles, payload.groups),
+      role,
     };
   } finally {
     clearTimeout(timer);
   }
+}
+
+interface GraphDirectoryMember {
+  id: string;
+  displayName?: string;
+  mail?: string;
+  userPrincipalName?: string;
+  department?: string;
+}
+
+export async function syncEntraDirectoryRolesFromGraph(): Promise<{
+  syncedCount: number;
+  roleUpdates: number;
+  revokedSessions: number;
+  skippedReason?: string;
+}> {
+  if (!graphClient.isEntraConfigured()) {
+    return {
+      syncedCount: 0,
+      roleUpdates: 0,
+      revokedSessions: 0,
+      skippedReason: 'Entra ID client credentials are not configured.',
+    };
+  }
+
+  const desiredByUser = new Map<
+    string,
+    { oid: string; displayName: string; email: string; department?: string; role: AdminRole }
+  >();
+
+  const roleOrder: Record<AdminRole, number> = {
+    'Compliance Auditor': 1,
+    'Intune Policy Operator': 2,
+    'Global Update Administrator': 3,
+  };
+
+  const assignGroupMembers = async (groupId: string | undefined, targetRole: AdminRole) => {
+    const trimmed = groupId?.trim();
+    if (!trimmed) return;
+    const { items: members } = await graphClient.fetchAllPages<GraphDirectoryMember>(
+      `/groups/${encodeURIComponent(trimmed)}/members?$select=id,displayName,mail,userPrincipalName,department`,
+      5
+    );
+    for (const m of members) {
+      const email = (m.mail || m.userPrincipalName || '').trim();
+      if (!m.id || !email) continue;
+      const existing = desiredByUser.get(email.toLowerCase());
+      if (!existing || roleOrder[targetRole] > roleOrder[existing.role]) {
+        desiredByUser.set(email.toLowerCase(), {
+          oid: m.id,
+          displayName: (m.displayName || email).trim(),
+          email,
+          department: m.department,
+          role: targetRole,
+        });
+      }
+    }
+  };
+
+  await assignGroupMembers(process.env.ENTRA_OPERATOR_GROUP_ID, 'Intune Policy Operator');
+  await assignGroupMembers(process.env.ENTRA_ADMIN_GROUP_ID, 'Global Update Administrator');
+
+  let syncedCount = 0;
+  let roleUpdates = 0;
+  let revokedSessions = 0;
+
+  for (const entry of desiredByUser.values()) {
+    const existing = await repository.findRbacMemberByIdentity(entry.oid, entry.email);
+    const roleChanged = existing && existing.role !== entry.role;
+    await repository.upsertEntraRbacMember({
+      oid: entry.oid,
+      displayName: entry.displayName,
+      email: entry.email,
+      role: entry.role,
+      department: entry.department,
+      syncSource: 'Entra Graph Sync',
+    });
+    syncedCount += 1;
+    if (roleChanged) {
+      roleUpdates += 1;
+      revokedSessions += await repository.revokeSessionsForUser(entry.oid, entry.email);
+    }
+  }
+
+  return { syncedCount, roleUpdates, revokedSessions };
 }

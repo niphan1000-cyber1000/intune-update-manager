@@ -8,8 +8,10 @@ import {
 } from '../data/mockIntuneStore.ts';
 import type {
   AdminRole,
+  AuditIntegrityReport,
   AuditLogEntry,
   BitLockerStatus,
+  BreakGlassEvent,
   ComplianceTrendPoint,
   DeploymentGroup,
   DeploymentGroupType,
@@ -18,6 +20,7 @@ import type {
   FeatureUpdatePolicy,
   GraphSyncJob,
   HardwareReadinessAssessment,
+  IdempotencyRecord,
   ManagedWindowsDevice,
   NotificationAlert,
   PolicyChangeRequest,
@@ -153,8 +156,28 @@ const previewOidcStates = new Map<string, { nonce: string; codeVerifier: string;
 const previewSyncDeltaLinks = new Map<string, string>();
 const previewDistributedLocks = new Map<string, { ownerId: string; expiresAtMs: number }>();
 const previewComplianceSnapshots: ComplianceTrendPoint[] = [];
+const previewIdempotencyRecords = new Map<string, IdempotencyRecord>();
+const previewBreakGlassEvents: BreakGlassEvent[] = [];
 
 let previewAuditTestHook: ((entry: AuditLogEntry) => void) | null = null;
+
+export function computeAuditEntryHash(prevHash: string | null | undefined, entry: AuditLogEntry): string {
+  const canonicalTimestamp = new Date(entry.timestamp).toISOString();
+  const payload = [
+    prevHash || 'GENESIS',
+    entry.id,
+    canonicalTimestamp,
+    entry.actorEmail,
+    entry.actorRole,
+    entry.action,
+    entry.targetType,
+    entry.targetName,
+    entry.result,
+    entry.details,
+    entry.dataSource,
+  ].join('|');
+  return crypto.createHash('sha256').update(payload, 'utf8').digest('hex');
+}
 
 function safeIso(d: Date | string | null | undefined, fallback = new Date().toISOString()): string {
   if (!d) return fallback;
@@ -173,11 +196,19 @@ async function insertAuditLogOnExecutor(
   entry: AuditLogEntry,
   correlationId?: string
 ): Promise<void> {
+  const prevRes = await executor.query<{ entry_hash: string | null }>(
+    `SELECT entry_hash FROM audit_logs WHERE entry_hash IS NOT NULL ORDER BY occurred_at DESC, id DESC LIMIT 1`
+  );
+  const prevHash = prevRes.rows[0]?.entry_hash ?? null;
+  const entryHash = computeAuditEntryHash(prevHash, entry);
+  entry.prevHash = prevHash;
+  entry.entryHash = entryHash;
+
   await executor.query(
     `INSERT INTO audit_logs (
        id, occurred_at, actor_name, actor_email, actor_role, action,
-       target_type, target_name, result, details, source_ip, correlation_id, data_source
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+       target_type, target_name, result, details, source_ip, correlation_id, data_source, prev_hash, entry_hash
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
      ON CONFLICT (id) DO NOTHING`,
     [
       entry.id,
@@ -193,6 +224,8 @@ async function insertAuditLogOnExecutor(
       entry.sourceIp,
       correlationId ?? null,
       entry.dataSource,
+      prevHash,
+      entryHash,
     ]
   );
 }
@@ -248,6 +281,8 @@ export const repository = {
     const snapSettings = structuredClone(mockStore.settings);
     const snapCrs = structuredClone(previewChangeRequests);
     const snapVersions = structuredClone(previewPolicyVersions);
+    const snapIdempotency = new Map(previewIdempotencyRecords);
+    const snapBreakGlass = structuredClone(previewBreakGlassEvents);
     const snapAuditLen = previewAppendOnlyAuditLogs.length;
 
     try {
@@ -257,6 +292,9 @@ export const repository = {
           previewAuditTestHook(audit.entry);
         }
         if (!isStrictNoMockData()) {
+          const prevHash = previewAppendOnlyAuditLogs.find((e) => Boolean(e.entryHash))?.entryHash ?? null;
+          audit.entry.prevHash = prevHash;
+          audit.entry.entryHash = computeAuditEntryHash(prevHash, audit.entry);
           previewAppendOnlyAuditLogs.unshift(audit.entry);
         }
       }
@@ -273,6 +311,11 @@ export const repository = {
       mockStore.settings = snapSettings;
       previewChangeRequests.splice(0, previewChangeRequests.length, ...snapCrs);
       previewPolicyVersions.splice(0, previewPolicyVersions.length, ...snapVersions);
+      previewIdempotencyRecords.clear();
+      for (const [k, v] of snapIdempotency.entries()) {
+        previewIdempotencyRecords.set(k, v);
+      }
+      previewBreakGlassEvents.splice(0, previewBreakGlassEvents.length, ...snapBreakGlass);
       if (previewAppendOnlyAuditLogs.length > snapAuditLen) {
         previewAppendOnlyAuditLogs.splice(0, previewAppendOnlyAuditLogs.length - snapAuditLen);
       }
@@ -395,6 +438,37 @@ export const repository = {
     previewSessions.delete(sessionId);
   },
 
+  async revokeSessionsForUser(userId: string, email?: string): Promise<number> {
+    let revoked = 0;
+    const normalizedEmail = email?.trim().toLowerCase() || '';
+    for (const [sid, rec] of previewSessions.entries()) {
+      if (
+        rec.user.id === userId ||
+        (normalizedEmail && rec.user.email.trim().toLowerCase() === normalizedEmail)
+      ) {
+        previewSessions.delete(sid);
+        revoked += 1;
+      }
+    }
+
+    const pool = getActivePoolOrThrowInProd();
+    if (pool) {
+      try {
+        const res = await pool.query(
+          `UPDATE user_sessions
+           SET revoked_at = NOW()
+           WHERE revoked_at IS NULL
+             AND (user_id = $1 OR ($2 <> '' AND LOWER(user_json->>'email') = LOWER($2)))`,
+          [userId, normalizedEmail]
+        );
+        revoked = Math.max(revoked, res.rowCount ?? 0);
+      } catch (err) {
+        rethrowIfStrict('revokeSessionsForUser', err);
+      }
+    }
+    return revoked;
+  },
+
   async getClaimedAdminHash(): Promise<string | null> {
     const pool = getActivePoolOrThrowInProd();
     if (pool) {
@@ -457,6 +531,11 @@ export const repository = {
       }
     }
     if (!isStrictNoMockData()) {
+      if (!entry.entryHash) {
+        const prevHash = previewAppendOnlyAuditLogs.find((e) => Boolean(e.entryHash))?.entryHash ?? null;
+        entry.prevHash = prevHash;
+        entry.entryHash = computeAuditEntryHash(prevHash, entry);
+      }
       previewAppendOnlyAuditLogs.unshift(entry);
     }
   },
@@ -492,8 +571,11 @@ export const repository = {
           details: string;
           source_ip: string;
           data_source: AuditLogEntry['dataSource'];
+          prev_hash: string | null;
+          entry_hash: string | null;
         }>(
-          `SELECT id, occurred_at, actor_name, actor_email, actor_role, action, target_type, target_name, result, details, source_ip, data_source
+          `SELECT id, occurred_at, actor_name, actor_email, actor_role, action, target_type, target_name,
+                  result, details, source_ip, data_source, prev_hash, entry_hash
            FROM audit_logs ${whereClause} ORDER BY occurred_at DESC LIMIT 500`,
           params
         );
@@ -510,6 +592,8 @@ export const repository = {
           details: r.details,
           sourceIp: r.source_ip || '0.0.0.0',
           dataSource: r.data_source,
+          prevHash: r.prev_hash,
+          entryHash: r.entry_hash,
         }));
       } catch (err) {
         rethrowIfStrict('listAuditLogs', err);
@@ -532,6 +616,86 @@ export const repository = {
       logs = logs.filter((l) => l.result === resultFilter);
     }
     return logs;
+  },
+
+  async verifyAuditLogIntegrity(): Promise<AuditIntegrityReport> {
+    let entriesAsc: AuditLogEntry[] = [];
+    const pool = getActivePoolOrThrowInProd();
+    if (pool) {
+      try {
+        const res = await pool.query<{
+          id: string;
+          occurred_at: Date;
+          actor_name: string;
+          actor_email: string;
+          actor_role: AuditLogEntry['actorRole'];
+          action: string;
+          target_type: AuditLogEntry['targetType'];
+          target_name: string;
+          result: AuditLogEntry['result'];
+          details: string;
+          source_ip: string;
+          data_source: AuditLogEntry['dataSource'];
+          prev_hash: string | null;
+          entry_hash: string | null;
+        }>(
+          `SELECT id, occurred_at, actor_name, actor_email, actor_role, action, target_type, target_name,
+                  result, details, source_ip, data_source, prev_hash, entry_hash
+           FROM audit_logs ORDER BY occurred_at ASC, id ASC LIMIT 5000`
+        );
+        entriesAsc = res.rows.map((r) => ({
+          id: r.id,
+          timestamp: safeIso(r.occurred_at),
+          actorName: r.actor_name,
+          actorEmail: r.actor_email,
+          actorRole: r.actor_role,
+          action: r.action,
+          targetType: r.target_type,
+          targetName: r.target_name,
+          result: r.result,
+          details: r.details,
+          sourceIp: r.source_ip || '0.0.0.0',
+          dataSource: r.data_source,
+          prevHash: r.prev_hash,
+          entryHash: r.entry_hash,
+        }));
+      } catch (err) {
+        rethrowIfStrict('verifyAuditLogIntegrity', err);
+      }
+    } else if (!isStrictNoMockData()) {
+      entriesAsc = [...previewAppendOnlyAuditLogs].reverse();
+    }
+
+    let chainedEntriesCount = 0;
+    let unhashedLegacyCount = 0;
+    const brokenEntryIds: string[] = [];
+    let expectedPrevHash: string | null = null;
+
+    for (const entry of entriesAsc) {
+      if (!entry.entryHash) {
+        unhashedLegacyCount += 1;
+        continue;
+      }
+      chainedEntriesCount += 1;
+      if ((entry.prevHash ?? null) !== expectedPrevHash) {
+        brokenEntryIds.push(entry.id);
+      } else {
+        const recomputed = computeAuditEntryHash(entry.prevHash ?? null, entry);
+        if (recomputed !== entry.entryHash) {
+          brokenEntryIds.push(entry.id);
+        }
+      }
+      expectedPrevHash = entry.entryHash;
+    }
+
+    return {
+      verified: brokenEntryIds.length === 0,
+      totalEntriesChecked: entriesAsc.length,
+      chainedEntriesCount,
+      unhashedLegacyCount,
+      brokenEntryIds,
+      latestEntryHash: expectedPrevHash,
+    };
   },
 
   async recordSystemEvent(
@@ -1693,11 +1857,14 @@ export const repository = {
           rollback_idempotency_key: string | null;
           rollback_notes: string | null;
           rolled_back_at: Date | null;
+          break_glass_used: boolean | null;
+          break_glass_ticket: string | null;
         }>(
           `SELECT id, title, change_type, target_policy_id, target_policy_name, payload_json,
                   previous_snapshot, impact_json, status, requested_by_id, requested_by_email, requested_by_name,
                   requested_at, approved_by_id, approved_by_email, approved_by_name, approved_at, approval_notes,
-                  deployed_by_email, deployed_at, idempotency_key, rollback_idempotency_key, rollback_notes, rolled_back_at
+                  deployed_by_email, deployed_at, idempotency_key, rollback_idempotency_key, rollback_notes, rolled_back_at,
+                  break_glass_used, break_glass_ticket
            FROM change_requests ORDER BY requested_at DESC LIMIT 200`
         );
         return res.rows.map((r) => ({
@@ -1725,6 +1892,8 @@ export const repository = {
           rollbackIdempotencyKey: r.rollback_idempotency_key ?? undefined,
           rollbackNotes: r.rollback_notes ?? undefined,
           rolledBackAt: r.rolled_back_at ? safeIso(r.rolled_back_at) : undefined,
+          breakGlassUsed: Boolean(r.break_glass_used),
+          breakGlassTicket: r.break_glass_ticket ?? undefined,
         }));
       } catch (err) {
         rethrowIfStrict('listChangeRequests', err);
@@ -1734,13 +1903,194 @@ export const repository = {
   },
 
   async getChangeRequest(id: string): Promise<PolicyChangeRequest | undefined> {
+    const pool = getActivePoolOrThrowInProd();
+    if (pool) {
+      const list = await this.listChangeRequests();
+      return list.find((cr) => cr.id === id);
+    }
     const list = await this.listChangeRequests();
     return list.find((cr) => cr.id === id);
   },
 
   async findChangeRequestByIdempotency(key: string): Promise<PolicyChangeRequest | undefined> {
+    const pool = getActivePoolOrThrowInProd();
+    if (pool) {
+      try {
+        const res = await pool.query<{ id: string }>(
+          `SELECT id FROM change_requests WHERE idempotency_key = $1 OR rollback_idempotency_key = $1 LIMIT 1`,
+          [key]
+        );
+        if (res.rows[0]) {
+          return this.getChangeRequest(res.rows[0].id);
+        }
+        return undefined;
+      } catch (err) {
+        rethrowIfStrict('findChangeRequestByIdempotency', err);
+      }
+    }
     const list = await this.listChangeRequests();
     return list.find((cr) => cr.idempotencyKey === key || cr.rollbackIdempotencyKey === key);
+  },
+
+  async getIdempotencyRecord(key: string): Promise<IdempotencyRecord | null> {
+    const pool = getActivePoolOrThrowInProd();
+    if (pool) {
+      try {
+        const res = await pool.query<{
+          idempotency_key: string;
+          operation: string;
+          resource_id: string;
+          actor_email: string;
+          request_hash: string;
+          response_status: number;
+          response_json: Record<string, unknown>;
+          created_at: Date;
+          expires_at: Date;
+        }>(
+          `SELECT idempotency_key, operation, resource_id, actor_email, request_hash, response_status, response_json, created_at, expires_at
+           FROM idempotency_records
+           WHERE idempotency_key = $1 AND expires_at > NOW()`,
+          [key]
+        );
+        if (!res.rows[0]) return null;
+        const r = res.rows[0];
+        return {
+          idempotencyKey: r.idempotency_key,
+          operation: r.operation,
+          resourceId: r.resource_id,
+          actorEmail: r.actor_email,
+          requestHash: r.request_hash,
+          responseStatus: r.response_status,
+          responseBody: r.response_json,
+          createdAt: safeIso(r.created_at),
+          expiresAt: safeIso(r.expires_at),
+        };
+      } catch (err) {
+        rethrowIfStrict('getIdempotencyRecord', err);
+      }
+    }
+    const rec = previewIdempotencyRecords.get(key);
+    if (!rec) return null;
+    if (new Date(rec.expiresAt).getTime() <= Date.now()) {
+      previewIdempotencyRecords.delete(key);
+      return null;
+    }
+    return rec;
+  },
+
+  async saveIdempotencyRecord(
+    record: Omit<IdempotencyRecord, 'createdAt' | 'expiresAt'> & { ttlDays?: number },
+    tx?: PoolClient | null
+  ): Promise<void> {
+    const ttlDays = Math.max(1, record.ttlDays ?? 7);
+    const now = new Date();
+    const expires = new Date(now.getTime() + ttlDays * 24 * 60 * 60 * 1000);
+    const full: IdempotencyRecord = {
+      idempotencyKey: record.idempotencyKey,
+      operation: record.operation,
+      resourceId: record.resourceId,
+      actorEmail: record.actorEmail,
+      requestHash: record.requestHash,
+      responseStatus: record.responseStatus,
+      responseBody: record.responseBody,
+      createdAt: now.toISOString(),
+      expiresAt: expires.toISOString(),
+    };
+
+    const executor = tx ?? getActivePoolOrThrowInProd();
+    if (executor) {
+      try {
+        await executor.query(
+          `INSERT INTO idempotency_records (
+             idempotency_key, operation, resource_id, actor_email, request_hash, response_status, response_json, expires_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8)
+           ON CONFLICT (idempotency_key) DO NOTHING`,
+          [
+            full.idempotencyKey,
+            full.operation,
+            full.resourceId,
+            full.actorEmail,
+            full.requestHash,
+            full.responseStatus,
+            JSON.stringify(full.responseBody),
+            expires,
+          ]
+        );
+        return;
+      } catch (err) {
+        if (tx) throw err;
+        rethrowIfStrict('saveIdempotencyRecord', err);
+      }
+    }
+    if (!previewIdempotencyRecords.has(full.idempotencyKey)) {
+      previewIdempotencyRecords.set(full.idempotencyKey, full);
+    }
+  },
+
+  async recordBreakGlassEvent(event: BreakGlassEvent, tx?: PoolClient | null): Promise<void> {
+    const executor = tx ?? getActivePoolOrThrowInProd();
+    if (executor) {
+      try {
+        await executor.query(
+          `INSERT INTO break_glass_events (
+             id, change_request_id, actor_id, actor_email, actor_role, incident_ticket, justification, source_ip, created_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+          [
+            event.id,
+            event.changeRequestId ?? null,
+            event.actorId,
+            event.actorEmail,
+            event.actorRole,
+            event.incidentTicket,
+            event.justification,
+            event.sourceIp,
+            new Date(event.createdAt),
+          ]
+        );
+        return;
+      } catch (err) {
+        if (tx) throw err;
+        rethrowIfStrict('recordBreakGlassEvent', err);
+      }
+    }
+    previewBreakGlassEvents.unshift(event);
+  },
+
+  async listBreakGlassEvents(limit = 50): Promise<BreakGlassEvent[]> {
+    const pool = getActivePoolOrThrowInProd();
+    if (pool) {
+      try {
+        const res = await pool.query<{
+          id: string;
+          change_request_id: string | null;
+          actor_id: string;
+          actor_email: string;
+          actor_role: AdminRole;
+          incident_ticket: string;
+          justification: string;
+          source_ip: string | null;
+          created_at: Date;
+        }>(
+          `SELECT id, change_request_id, actor_id, actor_email, actor_role, incident_ticket, justification, source_ip, created_at
+           FROM break_glass_events ORDER BY created_at DESC LIMIT $1`,
+          [limit]
+        );
+        return res.rows.map((r) => ({
+          id: r.id,
+          changeRequestId: r.change_request_id ?? undefined,
+          actorId: r.actor_id,
+          actorEmail: r.actor_email,
+          actorRole: r.actor_role,
+          incidentTicket: r.incident_ticket,
+          justification: r.justification,
+          sourceIp: r.source_ip || '0.0.0.0',
+          createdAt: safeIso(r.created_at),
+        }));
+      } catch (err) {
+        rethrowIfStrict('listBreakGlassEvents', err);
+      }
+    }
+    return isStrictNoMockData() ? [] : previewBreakGlassEvents.slice(0, limit);
   },
 
   async addChangeRequest(cr: PolicyChangeRequest, tx?: PoolClient | null): Promise<void> {
@@ -1797,7 +2147,9 @@ export const repository = {
              idempotency_key = $11,
              rollback_idempotency_key = $12,
              rollback_notes = $13,
-             rolled_back_at = $14
+             rolled_back_at = $14,
+             break_glass_used = $15,
+             break_glass_ticket = $16
          WHERE id = $1`,
         [
           cr.id,
@@ -1814,6 +2166,8 @@ export const repository = {
           cr.rollbackIdempotencyKey ?? null,
           cr.rollbackNotes ?? null,
           cr.rolledBackAt ? new Date(cr.rolledBackAt) : null,
+          Boolean(cr.breakGlassUsed),
+          cr.breakGlassTicket ?? null,
         ]
       );
       if (approvalDecision) {
@@ -2052,8 +2406,10 @@ export const repository = {
           department: string;
           last_sign_in: Date | null;
           mfa_enabled: boolean;
+          sync_source: RbacMember['syncSource'] | null;
+          last_synced_at: Date | null;
         }>(
-          `SELECT id, display_name, email, entra_object_id, role, department, last_sign_in, mfa_enabled
+          `SELECT id, display_name, email, entra_object_id, role, department, last_sign_in, mfa_enabled, sync_source, last_synced_at
            FROM rbac_assignments ORDER BY display_name ASC`
         );
         return res.rows.map((r) => ({
@@ -2065,12 +2421,122 @@ export const repository = {
           department: r.department,
           lastSignIn: safeIso(r.last_sign_in),
           mfaEnabled: r.mfa_enabled,
+          syncSource: r.sync_source ?? 'Seeded',
+          lastSyncedAt: r.last_synced_at ? safeIso(r.last_synced_at) : undefined,
         }));
       } catch (err) {
         rethrowIfStrict('listRbacMembers', err);
       }
     }
     return isStrictNoMockData() ? liveNoDbCache.rbacMembers : mockStore.rbacMembers;
+  },
+
+  async findRbacMemberByIdentity(userId: string, email: string): Promise<RbacMember | null> {
+    const members = await this.listRbacMembers();
+    const normEmail = email.trim().toLowerCase();
+    return (
+      members.find(
+        (m) =>
+          m.id === userId ||
+          m.entraObjectId === userId ||
+          (normEmail && m.email.trim().toLowerCase() === normEmail)
+      ) ?? null
+    );
+  },
+
+  async upsertEntraRbacMember(params: {
+    oid: string;
+    displayName: string;
+    email: string;
+    role: AdminRole;
+    department?: string;
+    syncSource: 'Entra OIDC' | 'Entra Graph Sync';
+  }): Promise<RbacMember> {
+    const nowIso = new Date().toISOString();
+    const memberId = `entra-${params.oid}`;
+    const pool = getActivePoolOrThrowInProd();
+    if (pool) {
+      try {
+        const res = await pool.query<{
+          id: string;
+          display_name: string;
+          email: string;
+          entra_object_id: string;
+          role: AdminRole;
+          department: string;
+          last_sign_in: Date | null;
+          mfa_enabled: boolean;
+          sync_source: RbacMember['syncSource'] | null;
+          last_synced_at: Date | null;
+        }>(
+          `INSERT INTO rbac_assignments (
+             id, entra_object_id, display_name, email, role, department, mfa_enabled, last_sign_in, sync_source, last_synced_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,TRUE,NOW(),$7,NOW())
+           ON CONFLICT (email) DO UPDATE SET
+             entra_object_id = EXCLUDED.entra_object_id,
+             display_name = EXCLUDED.display_name,
+             role = EXCLUDED.role,
+             last_sign_in = NOW(),
+             sync_source = EXCLUDED.sync_source,
+             last_synced_at = NOW()
+           RETURNING id, display_name, email, entra_object_id, role, department, last_sign_in, mfa_enabled, sync_source, last_synced_at`,
+          [
+            memberId,
+            params.oid,
+            params.displayName,
+            params.email,
+            params.role,
+            params.department || 'Microsoft Entra ID',
+            params.syncSource,
+          ]
+        );
+        const r = res.rows[0];
+        return {
+          id: r.id,
+          displayName: r.display_name,
+          email: r.email,
+          entraObjectId: r.entra_object_id,
+          role: r.role,
+          department: r.department,
+          lastSignIn: safeIso(r.last_sign_in),
+          mfaEnabled: r.mfa_enabled,
+          syncSource: r.sync_source ?? params.syncSource,
+          lastSyncedAt: r.last_synced_at ? safeIso(r.last_synced_at) : nowIso,
+        };
+      } catch (err) {
+        rethrowIfStrict('upsertEntraRbacMember', err);
+      }
+    }
+
+    const list = isStrictNoMockData() ? liveNoDbCache.rbacMembers : mockStore.rbacMembers;
+    const normEmail = params.email.trim().toLowerCase();
+    const existing = list.find(
+      (m) => m.entraObjectId === params.oid || m.email.trim().toLowerCase() === normEmail
+    );
+    if (existing) {
+      existing.entraObjectId = params.oid;
+      existing.displayName = params.displayName;
+      existing.role = params.role;
+      existing.lastSignIn = nowIso;
+      existing.syncSource = params.syncSource;
+      existing.lastSyncedAt = nowIso;
+      return existing;
+    }
+
+    const created: RbacMember = {
+      id: memberId,
+      entraObjectId: params.oid,
+      displayName: params.displayName,
+      email: params.email,
+      role: params.role,
+      department: params.department || 'Microsoft Entra ID',
+      lastSignIn: nowIso,
+      mfaEnabled: true,
+      syncSource: params.syncSource,
+      lastSyncedAt: nowIso,
+    };
+    list.push(created);
+    return created;
   },
 
   async updateRbacMemberRole(memberId: string, role: AdminRole, tx?: PoolClient | null): Promise<RbacMember | null> {
@@ -2086,9 +2552,13 @@ export const repository = {
           department: string;
           last_sign_in: Date | null;
           mfa_enabled: boolean;
+          sync_source: RbacMember['syncSource'] | null;
+          last_synced_at: Date | null;
         }>(
-          `UPDATE rbac_assignments SET role = $2 WHERE id = $1
-           RETURNING id, display_name, email, entra_object_id, role, department, last_sign_in, mfa_enabled`,
+          `UPDATE rbac_assignments
+           SET role = $2, sync_source = 'Local Governance Override', last_synced_at = NOW()
+           WHERE id = $1
+           RETURNING id, display_name, email, entra_object_id, role, department, last_sign_in, mfa_enabled, sync_source, last_synced_at`,
           [memberId, role]
         );
         if (res.rows[0]) {
@@ -2102,6 +2572,8 @@ export const repository = {
             department: r.department,
             lastSignIn: safeIso(r.last_sign_in),
             mfaEnabled: r.mfa_enabled,
+            syncSource: r.sync_source ?? 'Local Governance Override',
+            lastSyncedAt: r.last_synced_at ? safeIso(r.last_synced_at) : undefined,
           };
         }
         return null;
@@ -2114,6 +2586,8 @@ export const repository = {
     const member = mockStore.rbacMembers.find((m) => m.id === memberId);
     if (!member) return null;
     member.role = role;
+    member.syncSource = 'Local Governance Override';
+    member.lastSyncedAt = new Date().toISOString();
     return member;
   },
 

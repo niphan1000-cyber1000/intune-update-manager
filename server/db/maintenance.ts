@@ -95,10 +95,10 @@ export async function runDataRetentionMaintenance(): Promise<RetentionReport> {
     const moveRes = await client.query(
       `INSERT INTO audit_logs_archive (
          id, occurred_at, actor_name, actor_email, actor_role, action,
-         target_type, target_name, result, details, source_ip, correlation_id, data_source
+         target_type, target_name, result, details, source_ip, correlation_id, data_source, prev_hash, entry_hash
        )
        SELECT id, occurred_at, actor_name, actor_email, actor_role, action,
-              target_type, target_name, result, details, source_ip, correlation_id, data_source
+              target_type, target_name, result, details, source_ip, correlation_id, data_source, prev_hash, entry_hash
        FROM audit_logs
        WHERE occurred_at < NOW() - ($1::int * INTERVAL '1 day')
        ON CONFLICT (id) DO NOTHING`,

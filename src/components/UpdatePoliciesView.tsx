@@ -57,6 +57,15 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
   const [actionLoading, setActionLoading] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
+  const [breakGlassTarget, setBreakGlassTarget] = useState<PolicyChangeRequest | null>(null);
+  const [breakGlassForm, setBreakGlassForm] = useState({
+    incidentTicket: '',
+    justification: '',
+    breakGlassPassphrase: '',
+  });
+  const [breakGlassBusy, setBreakGlassBusy] = useState(false);
+  const [breakGlassError, setBreakGlassError] = useState<string | null>(null);
+
   // Create Ring Form state
   const [showCreateRing, setShowCreateRing] = useState(false);
   const [ringForm, setRingForm] = useState({
@@ -130,6 +139,33 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
       setActionError(msg);
     } finally {
       setActionLoading(false);
+    }
+  };
+
+  const handleBreakGlassSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!breakGlassTarget) return;
+    setBreakGlassBusy(true);
+    setBreakGlassError(null);
+    try {
+      await apiClient.breakGlassApproveChangeRequest(breakGlassTarget.id, {
+        incidentTicket: breakGlassForm.incidentTicket.trim(),
+        justification: breakGlassForm.justification.trim(),
+        breakGlassPassphrase: breakGlassForm.breakGlassPassphrase.trim() || undefined,
+      });
+      const approvedCrId = breakGlassTarget.id;
+      setBreakGlassTarget(null);
+      setBreakGlassForm({ incidentTicket: '', justification: '', breakGlassPassphrase: '' });
+      setFeedback({
+        type: 'success',
+        text: `Break-Glass emergency approval executed on ${approvedCrId} and Critical security alert logged.`,
+      });
+      await loadPolicies();
+      onDataChanged();
+    } catch (err) {
+      setBreakGlassError(err instanceof ApiError ? err.message : 'Break-Glass emergency approval failed.');
+    } finally {
+      setBreakGlassBusy(false);
     }
   };
 
@@ -932,12 +968,25 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
                       {cr.status === 'Pending Approval' &&
                         userRole === 'Global Update Administrator' &&
                         (currentUserEmail && cr.requestedByEmail.toLowerCase() === currentUserEmail.toLowerCase() ? (
-                          <span
-                            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700 rounded whitespace-nowrap"
-                            title="Separation of Duties requires a different Global Update Administrator to approve this change request."
-                          >
-                            Awaiting Peer Admin Approval
-                          </span>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700 rounded whitespace-nowrap"
+                              title="Separation of Duties requires a different Global Update Administrator to approve this change request."
+                            >
+                              Awaiting Peer Admin Approval
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setBreakGlassError(null);
+                                setBreakGlassForm({ incidentTicket: '', justification: '', breakGlassPassphrase: '' });
+                                setBreakGlassTarget(cr);
+                              }}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700 rounded hover:bg-amber-50 dark:hover:bg-amber-900/30 whitespace-nowrap"
+                            >
+                              <AlertTriangle className="w-3.5 h-3.5" /> Break-Glass Emergency
+                            </button>
+                          </div>
                         ) : (
                           <button
                             type="button"
@@ -1030,6 +1079,98 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
         }}
         onConfirm={executeConfirmedAction}
       />
+
+      {breakGlassTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="break-glass-title"
+        >
+          <form
+            onSubmit={handleBreakGlassSubmit}
+            className="w-full max-w-md rounded bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 shadow-lg p-5 space-y-4 text-xs"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div>
+                <h2 id="break-glass-title" className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Break-Glass Emergency Approval ({breakGlassTarget.id})
+                </h2>
+                <p className="text-slate-600 dark:text-slate-400 mt-1">
+                  Single-admin emergency overrides bypass peer approval, record an immutable incident audit entry, and
+                  dispatch a Critical security alert.
+                </p>
+              </div>
+            </div>
+
+            {breakGlassError && (
+              <div className="p-2.5 rounded bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 text-red-900 dark:text-red-200">
+                {breakGlassError}
+              </div>
+            )}
+
+            <div className="space-y-3">
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Incident Ticket ID *
+                </label>
+                <input
+                  required
+                  type="text"
+                  value={breakGlassForm.incidentTicket}
+                  onChange={(e) => setBreakGlassForm({ ...breakGlassForm, incidentTicket: e.target.value })}
+                  placeholder="e.g., INC-2026-0912"
+                  className="w-full px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Emergency Justification (min 15 chars) *
+                </label>
+                <textarea
+                  required
+                  minLength={15}
+                  rows={3}
+                  value={breakGlassForm.justification}
+                  onChange={(e) => setBreakGlassForm({ ...breakGlassForm, justification: e.target.value })}
+                  placeholder="Describe critical outage or zero-day remediation reason..."
+                  className="w-full px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Break-Glass Passphrase (if configured on server)
+                </label>
+                <input
+                  type="password"
+                  value={breakGlassForm.breakGlassPassphrase}
+                  onChange={(e) => setBreakGlassForm({ ...breakGlassForm, breakGlassPassphrase: e.target.value })}
+                  placeholder="Optional unless BREAK_GLASS_PASSPHRASE is set"
+                  className="w-full px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setBreakGlassTarget(null)}
+                className="px-3 py-1.5 border border-slate-300 dark:border-slate-700 rounded text-slate-700 dark:text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={breakGlassBusy || readOnlyDemoMode}
+                className="px-3.5 py-1.5 bg-amber-700 hover:bg-amber-800 text-white font-medium rounded disabled:opacity-50"
+              >
+                {breakGlassBusy ? 'Executing...' : 'Confirm Break-Glass Override'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };

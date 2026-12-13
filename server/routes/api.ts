@@ -15,6 +15,7 @@ import {
   isDemoModeAllowed,
   requireAuth,
   requireRole,
+  requireScope,
   revokeSessionToken,
   ROLE_SCOPES,
   setSessionCookie,
@@ -26,6 +27,7 @@ import {
 import {
   acknowledgeNotificationSchema,
   approveChangeRequestSchema,
+  breakGlassApproveSchema,
   claimAdminSchema,
   createChangeRequestSchema,
   createFeaturePolicySchema,
@@ -42,6 +44,7 @@ import {
   createEntraAuthorizeUrl,
   exchangeAndVerifyEntraCallback,
   isEntraSsoConfigured,
+  syncEntraDirectoryRolesFromGraph,
 } from '../services/entraAuth.ts';
 import { dispatchOperationalAlert } from '../services/alertDispatcher.ts';
 import { getGraphIntegrationStatus } from '../services/graphAdapter.ts';
@@ -53,6 +56,7 @@ import { buildXlsxBuffer } from '../services/xlsxBuilder.ts';
 import type {
   AdminRole,
   AuditLogEntry,
+  BreakGlassEvent,
   DriverUpdatePolicy,
   FeatureUpdatePolicy,
   PolicyChangeRequest,
@@ -87,13 +91,17 @@ for (const method of ['get', 'post', 'patch', 'put', 'delete'] as const) {
 }
 
 const IDEMPOTENCY_KEY_REGEX = /^[a-zA-Z0-9._:-]{8,128}$/;
-const inFlightCrMutations = new Set<string>();
 
 function parseIdempotencyKey(req: Request): string | null {
   const raw = req.headers['idempotency-key'];
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   return IDEMPOTENCY_KEY_REGEX.test(trimmed) ? trimmed : null;
+}
+
+function computeRequestHash(operation: string, resourceId: string, body: unknown): string {
+  const canonical = JSON.stringify({ operation, resourceId, body: body ?? {} });
+  return crypto.createHash('sha256').update(canonical).digest('hex');
 }
 
 // Enforce CSRF checks on all state-changing requests (inspects cookies/Origin directly)
@@ -914,6 +922,7 @@ apiRouter.post(
   '/policies/rings',
   requireAuth,
   requireRole(['Global Update Administrator', 'Intune Policy Operator']),
+  requireScope('DeviceManagementConfiguration.ReadWrite.All'),
   async (req: AuthenticatedRequest, res: Response) => {
     const parsed = parseBody(createRingSchema, req, res);
     if (!parsed) return;
@@ -984,6 +993,7 @@ apiRouter.patch(
   '/policies/rings/:id',
   requireAuth,
   requireRole(['Global Update Administrator', 'Intune Policy Operator']),
+  requireScope('DeviceManagementConfiguration.ReadWrite.All'),
   async (req: AuthenticatedRequest, res: Response) => {
     const rings = await repository.listUpdateRings();
     const ring = rings.find((r) => r.id === req.params.id);
@@ -1054,6 +1064,7 @@ apiRouter.post(
   '/policies/feature',
   requireAuth,
   requireRole(['Global Update Administrator', 'Intune Policy Operator']),
+  requireScope('WindowsUpdates.ReadWrite.All'),
   async (req: AuthenticatedRequest, res: Response) => {
     const parsed = parseBody(createFeaturePolicySchema, req, res);
     if (!parsed) return;
@@ -1108,6 +1119,7 @@ apiRouter.post(
   '/policies/quality',
   requireAuth,
   requireRole(['Global Update Administrator', 'Intune Policy Operator']),
+  requireScope('WindowsUpdates.ReadWrite.All'),
   async (req: AuthenticatedRequest, res: Response) => {
     const parsed = parseBody(createQualityPolicySchema, req, res);
     if (!parsed) return;
@@ -1159,6 +1171,7 @@ apiRouter.patch(
   '/policies/driver/:id',
   requireAuth,
   requireRole(['Global Update Administrator', 'Intune Policy Operator']),
+  requireScope('WindowsUpdates.ReadWrite.All'),
   async (req: AuthenticatedRequest, res: Response) => {
     if (isStrictNoMockFallback()) {
       res.status(501).json({
@@ -1231,6 +1244,27 @@ apiRouter.post(
     const parsed = parseBody(createChangeRequestSchema, req, res);
     if (!parsed) return;
 
+    const idempotencyKey = parseIdempotencyKey(req);
+    const reqHash = computeRequestHash('create-change-request', 'new', parsed);
+    if (idempotencyKey) {
+      const existingRec = await repository.getIdempotencyRecord(idempotencyKey);
+      if (existingRec) {
+        if (existingRec.operation === 'create-change-request' && existingRec.requestHash === reqHash) {
+          res.status(existingRec.responseStatus).json({
+            ...existingRec.responseBody,
+            idempotentReplay: true,
+            meta: await buildMeta(),
+          });
+          return;
+        }
+        res.status(409).json({
+          error: 'Idempotency-Key has already been used for a different change request or payload.',
+          code: 'IDEMPOTENCY_KEY_CONFLICT',
+        });
+        return;
+      }
+    }
+
     if (parsed.changeType === 'Approve Driver Batch' && isStrictNoMockFallback()) {
       res.status(501).json({
         error:
@@ -1298,6 +1332,20 @@ apiRouter.post(
 
     await repository.withAuditTransaction(async (tx) => {
       await repository.addChangeRequest(cr, tx);
+      if (idempotencyKey) {
+        await repository.saveIdempotencyRecord(
+          {
+            idempotencyKey,
+            operation: 'create-change-request',
+            resourceId: cr.id,
+            actorEmail: req.sessionUser?.email ?? 'operator@contoso-th.com',
+            requestHash: reqHash,
+            responseStatus: 201,
+            responseBody: { changeRequest: cr },
+          },
+          tx
+        );
+      }
       return {
         result: cr,
         audit: {
@@ -1393,6 +1441,142 @@ apiRouter.post(
 );
 
 apiRouter.post(
+  '/change-requests/:id/break-glass-approve',
+  requireAuth,
+  requireRole(['Global Update Administrator']),
+  requireScope('AuditLog.Read.All'),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const crId = String(req.params.id);
+    const parsed = parseBody(breakGlassApproveSchema, req, res);
+    if (!parsed) return;
+
+    const settings = await repository.getSystemSettings();
+    if (settings.readOnlyDemoMode) {
+      await appendAuditLog(req, {
+        action: 'Break-Glass Emergency Approval',
+        targetType: 'Update Ring',
+        targetName: crId,
+        result: 'Blocked (Read-Only)',
+        details: 'Write blocked because Global Read-Only Demonstration Mode is enabled.',
+      });
+      res.status(403).json({
+        error:
+          'Read-Only Demonstration Mode is active. Disable Read-Only Mode in Administration -> Settings (requires Global Update Administrator role) to test break-glass override.',
+        code: 'READ_ONLY_MODE_ACTIVE',
+      });
+      return;
+    }
+
+    const configuredPassphrase = process.env.BREAK_GLASS_PASSPHRASE?.trim();
+    if (configuredPassphrase) {
+      const provided = parsed.breakGlassPassphrase ?? '';
+      if (!provided || !verifyPlaintextSecretConstantTime(provided, configuredPassphrase)) {
+        await appendAuditLog(req, {
+          action: 'Denied Break-Glass Emergency Override',
+          targetType: 'Update Ring',
+          targetName: crId,
+          result: 'Denied (RBAC)',
+          details: `Invalid or missing break-glass emergency passphrase for incident ${parsed.incidentTicket}.`,
+        });
+        res.status(403).json({
+          error: 'Invalid or missing BREAK_GLASS_PASSPHRASE credential.',
+          code: 'BREAK_GLASS_PASSPHRASE_INVALID',
+        });
+        return;
+      }
+    }
+
+    const lockName = `cr-mutation:${crId}`;
+    const lockOwner = req.correlationId || crypto.randomBytes(6).toString('hex');
+    const acquired = await repository.acquireDistributedLock(lockName, lockOwner, 60);
+    if (!acquired) {
+      res.status(409).json({
+        error: 'A mutation is already in progress for this change request.',
+        code: 'CHANGE_REQUEST_IN_FLIGHT',
+      });
+      return;
+    }
+
+    try {
+      const cr = await repository.getChangeRequest(crId);
+      if (!cr) {
+        res.status(404).json({ error: 'Change request not found.' });
+        return;
+      }
+      if (cr.status !== 'Pending Approval') {
+        res.status(409).json({ error: `Change request is already ${cr.status}.` });
+        return;
+      }
+
+      const actorEmail = req.sessionUser?.email ?? 'admin@tenant';
+      const actorName = req.sessionUser?.displayName ?? 'Global Update Administrator';
+      const nowIso = new Date().toISOString();
+
+      cr.status = 'Approved';
+      cr.approvedById = req.sessionUser?.id;
+      cr.approvedByEmail = actorEmail;
+      cr.approvedByName = actorName;
+      cr.approvedAt = nowIso;
+      cr.approvalNotes = `[BREAK-GLASS ${parsed.incidentTicket}] ${parsed.justification}`;
+      cr.breakGlassUsed = true;
+      cr.breakGlassTicket = parsed.incidentTicket;
+
+      const breakGlassEvent: BreakGlassEvent = {
+        id: `bg-${crypto.randomBytes(4).toString('hex')}`,
+        changeRequestId: cr.id,
+        actorId: req.sessionUser?.id ?? 'unknown',
+        actorEmail,
+        actorRole: req.sessionUser?.role ?? 'Global Update Administrator',
+        incidentTicket: parsed.incidentTicket,
+        justification: parsed.justification,
+        sourceIp: getTrustedClientIp(req),
+        createdAt: nowIso,
+      };
+
+      await repository.withAuditTransaction(async (tx) => {
+        await repository.recordBreakGlassEvent(breakGlassEvent, tx);
+        await repository.updateChangeRequest(
+          cr,
+          {
+            approverEmail: actorEmail,
+            approverName: actorName,
+            decision: 'Approved',
+            notes: cr.approvalNotes,
+          },
+          tx
+        );
+        return {
+          result: cr,
+          audit: {
+            entry: buildAuditEntry(req, {
+              action: 'Break-Glass Emergency Approval',
+              targetType: 'Update Ring',
+              targetName: `${cr.id}: ${cr.title}`,
+              result: 'Success',
+              details: `Ticket ${parsed.incidentTicket}: ${parsed.justification}`,
+            }),
+            correlationId: req.correlationId,
+          },
+        };
+      });
+
+      await dispatchOperationalAlert({
+        alertId: breakGlassEvent.id,
+        severity: 'Critical',
+        category: 'Break-Glass Governance Override',
+        title: `Break-Glass emergency approval executed (${parsed.incidentTicket})`,
+        message: `${actorEmail} bypassed dual-control approval on ${cr.id} (${cr.targetPolicyName}): ${parsed.justification}`,
+        actorEmail,
+      });
+
+      res.json({ changeRequest: cr, breakGlassEvent, meta: await buildMeta() });
+    } finally {
+      await repository.releaseDistributedLock(lockName, lockOwner);
+    }
+  }
+);
+
+apiRouter.post(
   '/change-requests/:id/deploy',
   requireAuth,
   requireRole(['Global Update Administrator', 'Intune Policy Operator']),
@@ -1403,6 +1587,28 @@ apiRouter.post(
       res.status(400).json({
         error: 'Idempotency-Key header (8-128 alphanumeric/._:- characters) is required for deployment.',
         code: 'IDEMPOTENCY_KEY_REQUIRED',
+      });
+      return;
+    }
+
+    const reqHash = computeRequestHash('deploy-cr', crId, req.body ?? {});
+    const existingLedger = await repository.getIdempotencyRecord(idempotencyKey);
+    if (existingLedger) {
+      if (
+        existingLedger.operation === 'deploy-cr' &&
+        existingLedger.resourceId === crId &&
+        existingLedger.requestHash === reqHash
+      ) {
+        res.status(existingLedger.responseStatus).json({
+          ...existingLedger.responseBody,
+          idempotentReplay: true,
+          meta: await buildMeta(),
+        });
+        return;
+      }
+      res.status(409).json({
+        error: 'Idempotency-Key has already been used for a different change request, payload, or operation.',
+        code: 'IDEMPOTENCY_KEY_CONFLICT',
       });
       return;
     }
@@ -1420,7 +1626,10 @@ apiRouter.post(
       return;
     }
 
-    if (inFlightCrMutations.has(crId)) {
+    const lockName = `cr-mutation:${crId}`;
+    const lockOwner = req.correlationId || crypto.randomBytes(6).toString('hex');
+    const lockAcquired = await repository.acquireDistributedLock(lockName, lockOwner, 60);
+    if (!lockAcquired) {
       res.status(409).json({
         error: 'Deployment or rollback is already in progress for this change request.',
         code: 'CHANGE_REQUEST_IN_FLIGHT',
@@ -1428,7 +1637,6 @@ apiRouter.post(
       return;
     }
 
-    inFlightCrMutations.add(crId);
     try {
       const cr = await repository.getChangeRequest(crId);
       if (!cr) {
@@ -1437,6 +1645,18 @@ apiRouter.post(
       }
       if (cr.status !== 'Approved') {
         res.status(409).json({ error: 'Change request must be Approved before deployment.' });
+        return;
+      }
+
+      const requiredScope =
+        cr.impact.apiPlane === 'WUfB Deployment Service (Graph)'
+          ? 'WindowsUpdates.ReadWrite.All'
+          : 'DeviceManagementConfiguration.ReadWrite.All';
+      if (!req.sessionUser?.scopes?.includes(requiredScope)) {
+        res.status(403).json({
+          error: `Insufficient Graph permission scope for ${cr.impact.apiPlane}. Required scope: ${requiredScope}.`,
+          code: 'INSUFFICIENT_SCOPE',
+        });
         return;
       }
 
@@ -1481,7 +1701,7 @@ apiRouter.post(
         return;
       }
 
-      await repository.withAuditTransaction(async (tx) => {
+      const responseConflicts = await repository.withAuditTransaction(async (tx) => {
         if (cr.changeType === 'Modify Update Ring' && targetRing) {
           cr.previousSnapshot = { ...targetRing };
           if (typeof cr.payload.featureUpdateDeferralDays === 'number') {
@@ -1619,8 +1839,22 @@ apiRouter.post(
           tx
         );
 
+        const conflictsAfter = await repository.detectPolicyConflicts();
+        await repository.saveIdempotencyRecord(
+          {
+            idempotencyKey,
+            operation: 'deploy-cr',
+            resourceId: cr.id,
+            actorEmail,
+            requestHash: reqHash,
+            responseStatus: 200,
+            responseBody: { changeRequest: cr, conflicts: conflictsAfter },
+          },
+          tx
+        );
+
         return {
-          result: cr,
+          result: conflictsAfter,
           audit: {
             entry: buildAuditEntry(req, {
               action: 'Deployed Approved Policy Change',
@@ -1644,11 +1878,11 @@ apiRouter.post(
 
       res.json({
         changeRequest: cr,
-        conflicts: await repository.detectPolicyConflicts(),
+        conflicts: responseConflicts,
         meta: await buildMeta(),
       });
     } finally {
-      inFlightCrMutations.delete(crId);
+      await repository.releaseDistributedLock(lockName, lockOwner);
     }
   }
 );
@@ -1668,6 +1902,28 @@ apiRouter.post(
       return;
     }
 
+    const reqHash = computeRequestHash('rollback-cr', crId, req.body ?? {});
+    const existingLedger = await repository.getIdempotencyRecord(idempotencyKey);
+    if (existingLedger) {
+      if (
+        existingLedger.operation === 'rollback-cr' &&
+        existingLedger.resourceId === crId &&
+        existingLedger.requestHash === reqHash
+      ) {
+        res.status(existingLedger.responseStatus).json({
+          ...existingLedger.responseBody,
+          idempotentReplay: true,
+          meta: await buildMeta(),
+        });
+        return;
+      }
+      res.status(409).json({
+        error: 'Idempotency-Key has already been used for a different change request, payload, or operation.',
+        code: 'IDEMPOTENCY_KEY_CONFLICT',
+      });
+      return;
+    }
+
     const existingByKey = await repository.findChangeRequestByIdempotency(idempotencyKey);
     if (existingByKey) {
       if (existingByKey.id === crId && existingByKey.rollbackIdempotencyKey === idempotencyKey) {
@@ -1681,7 +1937,10 @@ apiRouter.post(
       return;
     }
 
-    if (inFlightCrMutations.has(crId)) {
+    const lockName = `cr-mutation:${crId}`;
+    const lockOwner = req.correlationId || crypto.randomBytes(6).toString('hex');
+    const lockAcquired = await repository.acquireDistributedLock(lockName, lockOwner, 60);
+    if (!lockAcquired) {
       res.status(409).json({
         error: 'Deployment or rollback is already in progress for this change request.',
         code: 'CHANGE_REQUEST_IN_FLIGHT',
@@ -1689,7 +1948,6 @@ apiRouter.post(
       return;
     }
 
-    inFlightCrMutations.add(crId);
     try {
       const cr = await repository.getChangeRequest(crId);
       if (!cr) {
@@ -1726,7 +1984,7 @@ apiRouter.post(
         return;
       }
 
-      await repository.withAuditTransaction(async (tx) => {
+      const responseConflicts = await repository.withAuditTransaction(async (tx) => {
         if (targetRing && cr.previousSnapshot) {
           if (typeof cr.previousSnapshot.featureUpdateDeferralDays === 'number') {
             targetRing.featureUpdateDeferralDays = cr.previousSnapshot.featureUpdateDeferralDays;
@@ -1772,8 +2030,22 @@ apiRouter.post(
           tx
         );
 
+        const conflictsAfter = await repository.detectPolicyConflicts();
+        await repository.saveIdempotencyRecord(
+          {
+            idempotencyKey,
+            operation: 'rollback-cr',
+            resourceId: cr.id,
+            actorEmail,
+            requestHash: reqHash,
+            responseStatus: 200,
+            responseBody: { changeRequest: cr, conflicts: conflictsAfter },
+          },
+          tx
+        );
+
         return {
-          result: cr,
+          result: conflictsAfter,
           audit: {
             entry: buildAuditEntry(req, {
               action: 'Rolled Back Policy Configuration',
@@ -1789,11 +2061,11 @@ apiRouter.post(
 
       res.json({
         changeRequest: cr,
-        conflicts: await repository.detectPolicyConflicts(),
+        conflicts: responseConflicts,
         meta: await buildMeta(),
       });
     } finally {
-      inFlightCrMutations.delete(crId);
+      await repository.releaseDistributedLock(lockName, lockOwner);
     }
   }
 );
@@ -1821,6 +2093,7 @@ apiRouter.patch(
   '/groups/reassign-device',
   requireAuth,
   requireRole(['Global Update Administrator', 'Intune Policy Operator']),
+  requireScope('DeviceManagementConfiguration.ReadWrite.All'),
   async (req: AuthenticatedRequest, res: Response) => {
     const parsed = parseBody(reassignGroupSchema, req, res);
     if (!parsed) return;
@@ -2200,6 +2473,23 @@ apiRouter.patch(
       return;
     }
 
+    const actorEmail = (req.sessionUser?.email ?? '').trim().toLowerCase();
+    const targetEmail = existing.email.trim().toLowerCase();
+    if (existing.id === req.sessionUser?.id || (actorEmail && targetEmail && actorEmail === targetEmail)) {
+      await appendAuditLog(req, {
+        action: 'Blocked RBAC Self-Modification (Separation of Duties)',
+        targetType: 'RBAC',
+        targetName: existing.email,
+        result: 'Denied (RBAC)',
+        details: `Administrator ${existing.email} cannot modify their own RBAC role assignment.`,
+      });
+      res.status(403).json({
+        error: 'Separation of Duties: Administrators cannot modify their own RBAC role assignment.',
+        code: 'SEPARATION_OF_DUTIES',
+      });
+      return;
+    }
+
     const parsed = parseBody(updateRbacSchema, req, res);
     if (!parsed) return;
 
@@ -2234,7 +2524,58 @@ apiRouter.patch(
       return;
     }
 
-    res.json({ member: updated, meta: await buildMeta() });
+    const revokedSessions = await repository.revokeSessionsForUser(updated.id, updated.email);
+    if (parsed.role === 'Global Update Administrator' && oldRole !== 'Global Update Administrator') {
+      await dispatchOperationalAlert({
+        alertId: `rbac-${updated.id}`,
+        severity: 'Warning',
+        category: 'RBAC Privilege Escalation',
+        title: `Elevated RBAC role: ${updated.email}`,
+        message: `${req.sessionUser?.email} promoted ${updated.email} from ${oldRole} to Global Update Administrator (revoked ${revokedSessions} active sessions).`,
+        actorEmail: req.sessionUser?.email ?? 'admin@tenant',
+      });
+    }
+
+    res.json({ member: updated, revokedSessions, meta: await buildMeta() });
+  }
+);
+
+apiRouter.post(
+  '/admin/rbac/sync-entra',
+  requireAuth,
+  requireRole(['Global Update Administrator']),
+  requireScope('AuditLog.Read.All'),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const syncResult = await syncEntraDirectoryRolesFromGraph();
+    await appendAuditLog(req, {
+      action: 'Synchronized Entra ID RBAC Directory',
+      targetType: 'RBAC',
+      targetName: 'Microsoft Entra ID Groups',
+      result: 'Success',
+      details: syncResult.skippedReason
+        ? `Skipped: ${syncResult.skippedReason}`
+        : `Synced ${syncResult.syncedCount} principals, updated ${syncResult.roleUpdates} roles, revoked ${syncResult.revokedSessions} stale sessions.`,
+    });
+    res.json({
+      syncResult,
+      members: await repository.listRbacMembers(),
+      meta: await buildMeta(),
+    });
+  }
+);
+
+apiRouter.get(
+  '/admin/audit-integrity',
+  requireAuth,
+  requireRole(['Global Update Administrator', 'Compliance Auditor']),
+  requireScope('AuditLog.Read.All'),
+  async (_req: AuthenticatedRequest, res: Response) => {
+    const [integrity, breakGlassEvents, meta] = await Promise.all([
+      repository.verifyAuditLogIntegrity(),
+      repository.listBreakGlassEvents(20),
+      buildMeta(),
+    ]);
+    res.json({ integrity, breakGlassEvents, meta });
   }
 );
 
@@ -2273,6 +2614,7 @@ apiRouter.post(
   '/admin/retention/run',
   requireAuth,
   requireRole(['Global Update Administrator']),
+  requireScope('AuditLog.Read.All'),
   async (req: AuthenticatedRequest, res: Response) => {
     const report = await runDataRetentionMaintenance();
     await appendAuditLog(req, {

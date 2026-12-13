@@ -128,3 +128,17 @@ export const approveChangeRequestSchema = z.object({
   decision: z.enum(['Approved', 'Rejected']).default('Approved'),
   notes: z.string().trim().max(500).optional(),
 });
+
+export const breakGlassApproveSchema = z.object({
+  incidentTicket: z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z0-9._-]{4,64}$/, 'Incident ticket ID must be 4-64 alphanumeric/._- characters (e.g. INC-2026-001).'),
+  justification: z
+    .string()
+    .trim()
+    .min(15, 'Emergency break-glass justification must be at least 15 characters.')
+    .max(500),
+  breakGlassPassphrase: z.string().max(128).optional(),
+  confirmBreakGlass: z.literal(true),
+});

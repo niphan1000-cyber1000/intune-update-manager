@@ -147,7 +147,9 @@ CREATE TABLE IF NOT EXISTS rbac_assignments (
   role             VARCHAR(64) NOT NULL CHECK (role IN ('Global Update Administrator', 'Intune Policy Operator', 'Compliance Auditor')),
   department       VARCHAR(120) NOT NULL,
   mfa_enabled      BOOLEAN NOT NULL DEFAULT TRUE,
-  last_sign_in     TIMESTAMPTZ
+  last_sign_in     TIMESTAMPTZ,
+  sync_source      VARCHAR(32) NOT NULL DEFAULT 'Seeded',
+  last_synced_at   TIMESTAMPTZ
 );
 
 CREATE TABLE IF NOT EXISTS user_sessions (
@@ -206,7 +208,9 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   details        TEXT NOT NULL,
   source_ip      VARCHAR(64),
   correlation_id VARCHAR(64),
-  data_source    VARCHAR(32) NOT NULL
+  data_source    VARCHAR(32) NOT NULL,
+  prev_hash      CHAR(64),
+  entry_hash     CHAR(64)
 );
 
 CREATE TABLE IF NOT EXISTS graph_sync_jobs (
@@ -360,6 +364,8 @@ CREATE TABLE IF NOT EXISTS audit_logs_archive (
   source_ip      VARCHAR(64),
   correlation_id VARCHAR(64),
   data_source    VARCHAR(32) NOT NULL,
+  prev_hash      CHAR(64),
+  entry_hash     CHAR(64),
   archived_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -377,5 +383,38 @@ CREATE TABLE IF NOT EXISTS retention_runs (
   archive_export_path       TEXT,
   status                    VARCHAR(24) NOT NULL DEFAULT 'Succeeded'
 );
+
+-- R4.2: Durable Idempotency Ledger, Break-Glass Governance & RBAC Sync Provenance
+CREATE TABLE IF NOT EXISTS idempotency_records (
+  idempotency_key VARCHAR(128) PRIMARY KEY,
+  operation       VARCHAR(64) NOT NULL,
+  resource_id     VARCHAR(128) NOT NULL,
+  actor_email     VARCHAR(255) NOT NULL,
+  request_hash    CHAR(64) NOT NULL,
+  response_status INT NOT NULL DEFAULT 200,
+  response_json   JSONB NOT NULL,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at      TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '7 days')
+);
+CREATE INDEX IF NOT EXISTS idx_idempotency_records_expires ON idempotency_records (expires_at);
+
+CREATE TABLE IF NOT EXISTS break_glass_events (
+  id                VARCHAR(64) PRIMARY KEY,
+  change_request_id VARCHAR(64) REFERENCES change_requests(id) ON DELETE SET NULL,
+  actor_id          VARCHAR(128) NOT NULL,
+  actor_email       VARCHAR(255) NOT NULL,
+  actor_role        VARCHAR(64) NOT NULL,
+  incident_ticket   VARCHAR(64) NOT NULL,
+  justification     TEXT NOT NULL,
+  source_ip         VARCHAR(64),
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_break_glass_created_at ON break_glass_events (created_at DESC);
+
+ALTER TABLE change_requests ADD COLUMN IF NOT EXISTS break_glass_used BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE change_requests ADD COLUMN IF NOT EXISTS break_glass_ticket VARCHAR(64);
+ALTER TABLE rbac_assignments ADD COLUMN IF NOT EXISTS sync_source VARCHAR(32) NOT NULL DEFAULT 'Seeded';
+ALTER TABLE rbac_assignments ADD COLUMN IF NOT EXISTS last_synced_at TIMESTAMPTZ;
+
 
 

@@ -204,6 +204,8 @@ export interface AuditLogEntry {
   details: string;
   sourceIp: string;
   dataSource: DataSourceMode;
+  prevHash?: string | null;
+  entryHash?: string | null;
 }
 
 export interface NotificationAlert {
@@ -228,6 +230,8 @@ export interface RbacMember {
   department: string;
   lastSignIn: string;
   mfaEnabled: boolean;
+  syncSource?: 'Seeded' | 'Entra OIDC' | 'Entra Graph Sync' | 'Local Governance Override';
+  lastSyncedAt?: string;
 }
 
 export interface SystemSettings {
@@ -290,6 +294,41 @@ export interface PolicyChangeRequest {
   rollbackIdempotencyKey?: string;
   rollbackNotes?: string;
   rolledBackAt?: string;
+  breakGlassUsed?: boolean;
+  breakGlassTicket?: string;
+}
+
+export interface IdempotencyRecord {
+  idempotencyKey: string;
+  operation: string;
+  resourceId: string;
+  actorEmail: string;
+  requestHash: string;
+  responseStatus: number;
+  responseBody: Record<string, unknown>;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface BreakGlassEvent {
+  id: string;
+  changeRequestId?: string;
+  actorId: string;
+  actorEmail: string;
+  actorRole: AdminRole;
+  incidentTicket: string;
+  justification: string;
+  sourceIp: string;
+  createdAt: string;
+}
+
+export interface AuditIntegrityReport {
+  verified: boolean;
+  totalEntriesChecked: number;
+  chainedEntriesCount: number;
+  unhashedLegacyCount: number;
+  brokenEntryIds: string[];
+  latestEntryHash: string | null;
 }
 
 export interface PolicyVersionRecord {

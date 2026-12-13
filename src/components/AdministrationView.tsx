@@ -1,4 +1,6 @@
 import {
+  AlertTriangle,
+  CheckCircle2,
   Cloud,
   Database,
   History,
@@ -14,7 +16,9 @@ import {
 import React, { useEffect, useState } from 'react';
 import type {
   AdminRole,
+  AuditIntegrityReport,
   AuditLogEntry,
+  BreakGlassEvent,
   RbacMember,
   SessionUser,
   SystemSettings,
@@ -46,12 +50,15 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
   const [bootstrap, setBootstrap] = useState<AdminBootstrapStatus | null>(null);
   const [members, setMembers] = useState<RbacMember[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [auditIntegrity, setAuditIntegrity] = useState<AuditIntegrityReport | null>(null);
+  const [breakGlassEvents, setBreakGlassEvents] = useState<BreakGlassEvent[]>([]);
   const [auditSearch, setAuditSearch] = useState('');
   const [auditResultFilter, setAuditResultFilter] = useState('all');
 
   const [passcodeInput, setPasscodeInput] = useState('');
   const [selectedElevationRole, setSelectedElevationRole] = useState<AdminRole>('Global Update Administrator');
   const [authBusy, setAuthBusy] = useState(false);
+  const [syncingEntraRbac, setSyncingEntraRbac] = useState(false);
 
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [pendingRoleChange, setPendingRoleChange] = useState<{
@@ -63,18 +70,25 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
 
   const isGlobalAdmin = sessionUser.role === 'Global Update Administrator';
   const canSyncOrProbe = isGlobalAdmin || sessionUser.role === 'Intune Policy Operator';
+  const canVerifyAuditIntegrity =
+    sessionUser.role === 'Global Update Administrator' || sessionUser.role === 'Compliance Auditor';
 
   const loadAll = async () => {
-    const [statusRes, bootstrapRes, rbacRes, logsRes] = await Promise.all([
+    const [statusRes, bootstrapRes, rbacRes, logsRes, integrityRes] = await Promise.all([
       apiClient.getSystemStatus(),
       apiClient.getAdminBootstrapStatus(),
       apiClient.getRbacMembers(),
       apiClient.getAuditLogs({ search: auditSearch, result: auditResultFilter }),
+      canVerifyAuditIntegrity ? apiClient.getAuditIntegrity().catch(() => null) : Promise.resolve(null),
     ]);
     setSysStatus(statusRes);
     setBootstrap(bootstrapRes);
     setMembers(rbacRes.members);
     setAuditLogs(logsRes.logs);
+    if (integrityRes) {
+      setAuditIntegrity(integrityRes.integrity);
+      setBreakGlassEvents(integrityRes.breakGlassEvents);
+    }
   };
 
   useEffect(() => {
@@ -180,13 +194,33 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
       setPendingRoleChange(null);
       setNotice({
         type: 'success',
-        text: `Updated RBAC role for ${pendingRoleChange.member.displayName} to ${pendingRoleChange.newRole}.`,
+        text: `Updated RBAC role for ${pendingRoleChange.member.displayName} to ${pendingRoleChange.newRole} and revoked stale sessions.`,
       });
       await loadAll();
     } catch (err) {
       setRoleError(err instanceof ApiError ? err.message : 'Failed to update RBAC role.');
     } finally {
       setRoleLoading(false);
+    }
+  };
+
+  const handleSyncEntraRbac = async () => {
+    setSyncingEntraRbac(true);
+    setNotice(null);
+    try {
+      const res = await apiClient.syncEntraRbac();
+      setMembers(res.members);
+      setNotice({
+        type: 'success',
+        text: res.syncResult.skippedReason
+          ? `Entra RBAC sync skipped: ${res.syncResult.skippedReason}`
+          : `Synchronized ${res.syncResult.syncedCount} Entra principals (${res.syncResult.roleUpdates} role updates, ${res.syncResult.revokedSessions} revoked sessions).`,
+      });
+      await loadAll();
+    } catch (err) {
+      setNotice({ type: 'error', text: err instanceof ApiError ? err.message : 'Entra RBAC sync failed.' });
+    } finally {
+      setSyncingEntraRbac(false);
     }
   };
 
@@ -473,9 +507,22 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 Role-Based Access Control (RBAC) Directory
               </h2>
-              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                Active Session: <span className="text-sky-700 dark:text-sky-400">{sessionUser.role}</span>
-              </span>
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Active Session: <span className="text-sky-700 dark:text-sky-400">{sessionUser.role}</span>
+                </span>
+                {isGlobalAdmin && (
+                  <button
+                    type="button"
+                    disabled={syncingEntraRbac}
+                    onClick={handleSyncEntraRbac}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${syncingEntraRbac ? 'animate-spin' : ''}`} />
+                    {syncingEntraRbac ? 'Syncing Entra...' : 'Sync Entra Roles'}
+                  </button>
+                )}
+              </div>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
@@ -485,47 +532,59 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
                     <th className="py-2.5 px-4">Department</th>
                     <th className="py-2.5 px-4">Entra Object ID</th>
                     <th className="py-2.5 px-4">Assigned Role</th>
+                    <th className="py-2.5 px-4">Provenance</th>
                     <th className="py-2.5 px-4">MFA</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {members.map((m) => (
-                    <tr key={m.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                      <td className="py-3 px-4 whitespace-nowrap">
-                        <div className="font-medium text-slate-900 dark:text-slate-100">{m.displayName}</div>
-                        <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">{m.email}</div>
-                      </td>
-                      <td className="py-3 px-4 whitespace-nowrap text-slate-700 dark:text-slate-300">{m.department}</td>
-                      <td className="py-3 px-4 whitespace-nowrap font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                        {m.entraObjectId}
-                      </td>
-                      <td className="py-3 px-4 whitespace-nowrap">
-                        {isGlobalAdmin ? (
-                          <select
-                            aria-label={`Role for ${m.displayName}`}
-                            value={m.role}
-                            onChange={(e) => {
-                              const next = e.target.value as AdminRole;
-                              if (next !== m.role) {
-                                setRoleError(null);
-                                setPendingRoleChange({ member: m, newRole: next });
-                              }
-                            }}
-                            className="px-2 py-1 text-xs rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                          >
-                            <option value="Global Update Administrator">Global Update Administrator</option>
-                            <option value="Intune Policy Operator">Intune Policy Operator</option>
-                            <option value="Compliance Auditor">Compliance Auditor</option>
-                          </select>
-                        ) : (
-                          <span className="text-slate-800 dark:text-slate-200">{m.role}</span>
-                        )}
-                      </td>
-                      <td className="py-3 px-4 whitespace-nowrap text-emerald-700 dark:text-emerald-400 font-medium">
-                        {m.mfaEnabled ? 'Enforced' : 'Pending'}
-                      </td>
-                    </tr>
-                  ))}
+                  {members.map((m) => {
+                    const isSelf =
+                      m.id === sessionUser.id ||
+                      m.email.trim().toLowerCase() === sessionUser.email.trim().toLowerCase();
+                    return (
+                      <tr key={m.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <div className="font-medium text-slate-900 dark:text-slate-100">{m.displayName}</div>
+                          <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">{m.email}</div>
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap text-slate-700 dark:text-slate-300">{m.department}</td>
+                        <td className="py-3 px-4 whitespace-nowrap font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          {m.entraObjectId}
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          {isGlobalAdmin && !isSelf ? (
+                            <select
+                              aria-label={`Role for ${m.displayName}`}
+                              value={m.role}
+                              onChange={(e) => {
+                                const next = e.target.value as AdminRole;
+                                if (next !== m.role) {
+                                  setRoleError(null);
+                                  setPendingRoleChange({ member: m, newRole: next });
+                                }
+                              }}
+                              className="px-2 py-1 text-xs rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                            >
+                              <option value="Global Update Administrator">Global Update Administrator</option>
+                              <option value="Intune Policy Operator">Intune Policy Operator</option>
+                              <option value="Compliance Auditor">Compliance Auditor</option>
+                            </select>
+                          ) : (
+                            <span className="text-slate-800 dark:text-slate-200">
+                              {m.role}
+                              {isSelf ? ' (Self)' : ''}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap text-[11px] text-slate-500 dark:text-slate-400">
+                          {m.syncSource || 'Seeded'}
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap text-emerald-700 dark:text-emerald-400 font-medium">
+                          {m.mfaEnabled ? 'Enforced' : 'Pending'}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -536,6 +595,49 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
       {/* TAB 3: AUDIT LOGS */}
       {activeTab === 'audit' && (
         <div className="space-y-4">
+          {auditIntegrity && (
+            <div
+              className={`p-3.5 rounded border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                auditIntegrity.verified
+                  ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
+                  : 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-800 text-red-900 dark:text-red-200'
+              }`}
+            >
+              <div className="flex items-center gap-2 font-medium">
+                {auditIntegrity.verified ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-red-600 dark:text-red-400" />
+                )}
+                <span>
+                  {auditIntegrity.verified
+                    ? `Audit Hash Chain Verified (${auditIntegrity.chainedEntriesCount} chained entries)`
+                    : `Audit Hash Chain Tamper Alert (${auditIntegrity.brokenEntryIds.length} mismatched entries)`}
+                </span>
+              </div>
+              {auditIntegrity.latestEntryHash && (
+                <span className="font-mono text-[11px] opacity-80">
+                  Tip: {auditIntegrity.latestEntryHash.slice(0, 16)}&hellip;
+                </span>
+              )}
+            </div>
+          )}
+
+          {breakGlassEvents.length > 0 && (
+            <div className="p-3.5 rounded border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-950 dark:text-amber-200 space-y-1">
+              <div className="font-semibold flex items-center gap-1.5">
+                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                <span>Recent Break-Glass Emergency Approvals ({breakGlassEvents.length})</span>
+              </div>
+              {breakGlassEvents.slice(0, 3).map((ev) => (
+                <div key={ev.id} className="text-[11px] text-amber-900 dark:text-amber-200/90">
+                  <span className="font-mono font-medium">{ev.incidentTicket}</span> &middot; {ev.actorEmail} &middot;{' '}
+                  {ev.justification}
+                </div>
+              ))}
+            </div>
+          )}
+
           <div className="p-3.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-3">
             <div className="relative flex-1 min-w-[220px]">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />

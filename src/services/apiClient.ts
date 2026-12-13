@@ -1,6 +1,8 @@
 import type {
   AdminRole,
+  AuditIntegrityReport,
   AuditLogEntry,
+  BreakGlassEvent,
   DataSourceMode,
   DeploymentGroup,
   DriverUpdatePolicy,
@@ -356,6 +358,19 @@ export const apiClient = {
     });
   },
 
+  breakGlassApproveChangeRequest(
+    id: string,
+    payload: { incidentTicket: string; justification: string; breakGlassPassphrase?: string }
+  ) {
+    return requestJson<{ changeRequest: PolicyChangeRequest; breakGlassEvent: BreakGlassEvent; meta: ApiMeta }>(
+      `/api/change-requests/${encodeURIComponent(id)}/break-glass-approve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ ...payload, confirmBreakGlass: true }),
+      }
+    );
+  },
+
   deployChangeRequest(id: string, idempotencyKey: string) {
     return requestJson(`/api/change-requests/${encodeURIComponent(id)}/deploy`, {
       method: 'POST',
@@ -489,5 +504,24 @@ export const apiClient = {
       method: 'PATCH',
       body: JSON.stringify({ role, confirmed }),
     });
+  },
+
+  syncEntraRbac(): Promise<{
+    syncResult: { syncedCount: number; roleUpdates: number; revokedSessions: number; skippedReason?: string };
+    members: RbacMember[];
+    meta: ApiMeta;
+  }> {
+    return requestJson('/api/admin/rbac/sync-entra', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+
+  getAuditIntegrity(): Promise<{
+    integrity: AuditIntegrityReport;
+    breakGlassEvents: BreakGlassEvent[];
+    meta: ApiMeta;
+  }> {
+    return requestJson('/api/admin/audit-integrity');
   },
 };
