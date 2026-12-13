@@ -27,3 +27,8 @@ output "dr_backup_container_name" {
   description = "Private Azure Blob container storing encrypted DR backups"
   value       = azurerm_storage_container.dr_backups.name
 }
+
+output "monitor_action_group_id" {
+  description = "Azure Monitor Action Group resource ID for operational alert routing"
+  value       = azurerm_monitor_action_group.ops.id
+}

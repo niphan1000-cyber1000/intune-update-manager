@@ -1,4 +1,4 @@
-name: CI Quality, Security & Container Pipeline
+name: CI Quality, Security, Terraform & Container Pipeline
 
 on:
   push:
@@ -8,9 +8,10 @@ on:
 
 permissions:
   contents: read
+  security-events: write
 
 jobs:
-  quality-and-security:
+  quality-e2e-and-load:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,27 +30,77 @@ jobs:
       - name: TypeScript type-check
         run: npm run lint
 
-      - name: Static secret-leak guard (no private secrets exposed via VITE_)
-        run: |
-          if grep -rnE "VITE_(AZURE_CLIENT_SECRET|SESSION_SECRET|DATABASE_URL|DEMO_ADMIN_PASSCODE|METRICS_SCRAPE_TOKEN)" src/ .env.example server/; then
-            echo "ERROR: Private backend secret found with VITE_ prefix!"
-            exit 1
-          fi
-
-      - name: Run unit, integration & automated security tests
+      - name: Run unit, integration & E2E test suites
         run: npm test
+
+      - name: Run concurrent API load & SLO benchmark
+        run: npm run test:load
 
       - name: Build production bundle
         run: npm run build
 
-      - name: Dependency vulnerability audit
-        run: bun audit --audit-level=high
+  security-scanning:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies (Bun lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: Run SAST, secret-leak, container & dependency audit scan
+        run: bash scripts/security-scan.sh
+
+      - name: Run Trivy filesystem vulnerability & misconfig scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          severity: 'HIGH,CRITICAL'
+          ignore-unfixed: true
+          exit-code: '1'
+
+  terraform-quality-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.9.8'
+          terraform_wrapper: false
+
+      - name: Run Terraform format, validate & baseline security gate
+        run: bash scripts/terraform-gate.sh infra/terraform
+
+      - name: Run Trivy IaC security scan on Terraform
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: 'config'
+          scan-ref: 'infra/terraform'
+          severity: 'HIGH,CRITICAL'
+          exit-code: '1'
 
   container-verification:
     runs-on: ubuntu-latest
-    needs: quality-and-security
+    needs: [quality-e2e-and-load, security-scanning, terraform-quality-gate]
     steps:
       - uses: actions/checkout@v4
 
       - name: Verify hardened Docker build
         run: docker build --target runtime -t intune-update-manager:ci .
+
+      - name: Scan built container image with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: 'intune-update-manager:ci'
+          severity: 'CRITICAL'
+          ignore-unfixed: true
+          exit-code: '1'

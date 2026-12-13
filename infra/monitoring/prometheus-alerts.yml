@@ -1,0 +1,52 @@
+groups:
+  - name: intune_update_manager_slo_alerts
+    rules:
+      - alert: IntuneManagerTargetDown
+        expr: up{job="intune-update-manager"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: intune-update-manager
+        annotations:
+          summary: "Intune Update Manager instance unreachable"
+          description: "Prometheus failed to scrape /api/metrics for more than 2 minutes."
+
+      - alert: IntuneManager5xxErrorRateHigh
+        expr: intune_um_http_error_rate_percent > 2
+        for: 5m
+        labels:
+          severity: critical
+          service: intune-update-manager
+        annotations:
+          summary: "HTTP 5xx error rate exceeded 2% SLO"
+          description: "Production API 5xx error rate is {{ $value }}%, breaching the 99% availability SLO."
+
+      - alert: IntuneManagerP95LatencyDegraded
+        expr: intune_um_http_request_duration_p95_ms > 500
+        for: 5m
+        labels:
+          severity: warning
+          service: intune-update-manager
+        annotations:
+          summary: "API p95 latency exceeded 500ms"
+          description: "Rolling p95 request latency is {{ $value }}ms across recent HTTP requests."
+
+      - alert: IntuneManagerRbacDenialSpike
+        expr: increase(intune_um_rbac_denials_total[15m]) > 15
+        for: 1m
+        labels:
+          severity: warning
+          service: intune-update-manager
+        annotations:
+          summary: "Elevated RBAC / CSRF denial rate detected"
+          description: "Over 15 authorization or CSRF rejections recorded in the past 15 minutes."
+
+      - alert: IntuneManagerHighMemoryUsage
+        expr: intune_um_process_resident_memory_mb > 1536
+        for: 10m
+        labels:
+          severity: warning
+          service: intune-update-manager
+        annotations:
+          summary: "Node.js RSS memory approaching 2Gi container limit"
+          description: "Resident set memory is {{ $value }}MB."

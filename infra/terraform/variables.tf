@@ -79,3 +79,16 @@ variable "allow_public_postgres_access" {
   type        = bool
   default     = false
 }
+
+variable "alert_email" {
+  description = "Operations email address for Azure Monitor production alerts"
+  type        = string
+  default     = "secops@contoso-th.com"
+}
+
+variable "alert_webhook_uri" {
+  description = "Optional HTTPS SIEM / Teams / PagerDuty webhook URL for Azure Monitor Action Group"
+  type        = string
+  default     = ""
+  sensitive   = true
+}

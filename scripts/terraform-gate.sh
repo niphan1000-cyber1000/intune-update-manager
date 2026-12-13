@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# R3.1: Terraform Quality Gate Script
+# Validates HCL structure, Azure provider rules, and security baselines.
+# Usage: ./scripts/terraform-gate.sh [infra/terraform]
+
+TF_DIR="${1:-infra/terraform}"
+
+if [[ ! -d "${TF_DIR}" ]]; then
+  echo "ERROR: Terraform directory not found: ${TF_DIR}" >&2
+  exit 1
+fi
+
+echo "[Terraform Gate] Checking ${TF_DIR}..."
+
+# Reject any legacy GCP providers/resources inside Azure IaC directory
+if grep -rnE "google_|hashicorp/google" "${TF_DIR}"/*.tf >/dev/null 2>&1; then
+  echo "ERROR: Legacy GCP resources detected in Azure Terraform directory!" >&2
+  exit 1
+fi
+
+if command -v terraform >/dev/null 2>&1; then
+  terraform -chdir="${TF_DIR}" fmt -check -recursive -diff
+  terraform -chdir="${TF_DIR}" init -backend=false -input=false >/dev/null
+  terraform -chdir="${TF_DIR}" validate
+  echo "[Terraform Gate] terraform fmt & validate PASSED."
+else
+  echo "[Terraform Gate] terraform binary not installed locally; running static HCL & security policy checks..."
+  node -e '
+    const fs = require("fs");
+    const path = require("path");
+    const dir = process.argv[1];
+    const files = fs.readdirSync(dir).filter(f => f.endsWith(".tf"));
+    if (files.length === 0) throw new Error("No .tf files found");
+    const combined = files.map(f => fs.readFileSync(path.join(dir, f), "utf8")).join("\n");
+    const checks = [
+      ["azurerm provider", /provider\s+"azurerm"/],
+      ["TLS secure transport ON", /require_secure_transport/],
+      ["Key Vault RBAC enabled", /rbac_authorization_enabled\s*=\s*true/],
+      ["No insecure Container App ingress", /allow_insecure_connections\s*=\s*false/],
+      ["Storage HTTPS only", /https_traffic_only_enabled\s*=\s*true/],
+      ["Private DR backup container", /container_access_type\s*=\s*"private"/],
+      ["Monitor Action Group", /resource\s+"azurerm_monitor_action_group"\s+"ops"/],
+    ];
+    for (const [label, re] of checks) {
+      if (!re.test(combined)) throw new Error("Missing Terraform baseline rule: " + label);
+    }
+    console.log("[Terraform Gate] Static HCL baseline verification PASSED (" + files.length + " files).");
+  ' "${TF_DIR}"
+fi
+
+if command -v tflint >/dev/null 2>&1; then
+  tflint --chdir="${TF_DIR}" --init >/dev/null 2>&1 || true
+  tflint --chdir="${TF_DIR}"
+fi
+
+if command -v tfsec >/dev/null 2>&1; then
+  tfsec "${TF_DIR}" --minimum-severity HIGH
+fi
+
+echo "[Terraform Gate] All checks passed."
