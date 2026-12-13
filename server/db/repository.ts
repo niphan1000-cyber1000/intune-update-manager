@@ -1529,6 +1529,7 @@ export const repository = {
     devices: ManagedWindowsDevice[];
     removedDeviceIds?: string[];
     isDelta?: boolean;
+    isTruncated?: boolean;
     updateRings: UpdateRingPolicy[];
     featurePolicies?: FeatureUpdatePolicy[];
     qualityPolicies?: QualityUpdatePolicy[];
@@ -1635,7 +1636,7 @@ export const repository = {
               [removedIds]
             );
           }
-        } else if (syncedDeviceIds.length > 0) {
+        } else if (syncedDeviceIds.length > 0 && !payload.isTruncated) {
           await client.query(
             `UPDATE managed_devices SET deleted_at = NOW() WHERE intune_device_id <> ALL($1::text[]) AND deleted_at IS NULL`,
             [syncedDeviceIds]

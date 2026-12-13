@@ -133,6 +133,9 @@ export function validateRuntimeConfiguration(
     if (!clientSecret || clientSecret.length < 12 || WEAK_SECRET_PATTERNS.some((rx) => rx.test(clientSecret))) {
       errors.push('AZURE_CLIENT_SECRET must be set to a real client secret (>= 12 chars) in production.');
     }
+    if (!env.BREAK_GLASS_PASSPHRASE?.trim() || env.BREAK_GLASS_PASSPHRASE.trim().length < 12 || WEAK_SECRET_PATTERNS.some((rx) => rx.test(env.BREAK_GLASS_PASSPHRASE!))) {
+      errors.push('BREAK_GLASS_PASSPHRASE is required and must be strong (>= 12 chars without weak patterns) when NODE_ENV=production.');
+    }
     if (!redirectUri) {
       errors.push('AZURE_REDIRECT_URI is required when NODE_ENV=production.');
     } else {

@@ -270,20 +270,7 @@ function assessHardwareReadiness(
       ? Number((freeBytes / 1024 ** 3).toFixed(1))
       : null;
 
-  if (majorBuild !== null && majorBuild >= 22000) {
-    return {
-      windows11Eligible: true,
-      hardwareReadiness: {
-        status: 'Already Windows 11',
-        tpmStatus,
-        secureBootStatus,
-        cpuCompatible,
-        ramGb,
-        storageFreeGb,
-        assessmentSource: 'OS Build >= 22000 (Windows 11)',
-      },
-    };
-  }
+
 
   const explicitStatus = raw.windows11ReadinessStatus;
   const hasFailedSignal =
@@ -399,6 +386,10 @@ export function normalizeGraphDevice(
     complianceStatus = 'Non-compliant';
     updateStatus = 'Stale (>90d)';
     securityState = 'Not checked in 90+ days';
+  } else if (!lastCheckIn || meta.version === 'Unknown') {
+    complianceStatus = 'Unknown';
+    updateStatus = 'Unknown';
+    securityState = 'Unknown build';
   } else if (complianceRaw === 'noncompliant' || complianceRaw === 'conflict' || complianceRaw === 'error') {
     complianceStatus = 'Non-compliant';
     updateStatus = 'Failed';
@@ -406,21 +397,11 @@ export function normalizeGraphDevice(
   } else if (complianceRaw === 'ingraceperiod') {
     complianceStatus = 'In grace period';
     updateStatus = 'Pending install';
-    securityState = meta.version === 'Unknown' ? 'Unknown build' : 'Exposed';
-  } else if (lastCheckIn === null || complianceRaw === 'unknown' || !complianceRaw) {
-    complianceStatus = 'Unknown';
-    updateStatus = 'Unknown';
-    securityState = 'Unknown build';
+    securityState = 'Exposed';
   } else if (complianceRaw === 'compliant') {
-    if (meta.version === 'Unknown') {
-      complianceStatus = 'Unknown';
-      updateStatus = 'Unknown';
-      securityState = 'Unknown build';
-    } else {
-      complianceStatus = 'Compliant';
-      updateStatus = 'Up to date';
-      securityState = 'Current';
-    }
+    complianceStatus = 'Compliant';
+    updateStatus = 'Up to date';
+    securityState = 'Current';
   } else {
     complianceStatus = 'Unknown';
     updateStatus = 'Unknown';
@@ -896,6 +877,7 @@ export async function runGraphSync(
       devices: normalizedDevices,
       removedDeviceIds: deviceDelta.removedIds,
       isDelta: isDeltaExecution,
+      isTruncated: anyTruncated,
       updateRings: normalizedRings,
       featurePolicies: syncedFeaturePolicies.length > 0 ? syncedFeaturePolicies : undefined,
       qualityPolicies: syncedQualityPolicies.length > 0 ? syncedQualityPolicies : undefined,

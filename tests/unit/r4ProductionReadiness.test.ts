@@ -79,6 +79,7 @@ describe('R4.5 Production Readiness & Zero-Downtime Operations Suite', () => {
       NODE_ENV: 'production',
       INTUNE_DATA_SOURCE: 'graph',
       SESSION_SECRET: '4f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a',
+      BREAK_GLASS_PASSPHRASE: 'SecureBreakGlassPassphrase123!',
       DATABASE_URL: 'postgres://intune_admin:StrongPass123!@psql-server.postgres.database.azure.com:5432/intune_um?sslmode=require',
       APP_URL: 'https://intune-manager.contoso.com',
       AZURE_TENANT_ID: '12345678-1234-1234-1234-123456789abc',

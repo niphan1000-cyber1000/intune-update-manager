@@ -93,6 +93,12 @@ export function isAllowedWebhookUrl(urlString: string): boolean {
       if (octet >= 64 && octet <= 127) return false;
     }
 
+    // Block raw IPv4 or IPv6 literals in webhooks to prevent DNS rebinding bypass
+    const isIpLiteral = /^(?:\d{1,3}\.){3}\d{1,3}$/.test(host) || host.startsWith('[') || host.includes(':');
+    if (isIpLiteral) {
+      return false;
+    }
+
     return true;
   } catch {
     return false;

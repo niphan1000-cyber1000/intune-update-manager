@@ -1518,6 +1518,14 @@ apiRouter.post(
     }
 
     const configuredPassphrase = process.env.BREAK_GLASS_PASSPHRASE?.trim();
+    const isProd = process.env.NODE_ENV === 'production';
+    if (isProd && !configuredPassphrase) {
+      res.status(500).json({
+        error: 'Break-glass emergency approval is disabled because BREAK_GLASS_PASSPHRASE is not configured in production.',
+        code: 'BREAK_GLASS_NOT_CONFIGURED',
+      });
+      return;
+    }
     if (configuredPassphrase) {
       const provided = parsed.breakGlassPassphrase ?? '';
       if (!provided || !verifyPlaintextSecretConstantTime(provided, configuredPassphrase)) {

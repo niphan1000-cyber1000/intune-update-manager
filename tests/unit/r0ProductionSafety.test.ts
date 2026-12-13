@@ -13,6 +13,7 @@ import type { PolicyChangeRequest } from '../../server/types.ts';
 const VALID_PROD_ENV: NodeJS.ProcessEnv = {
   NODE_ENV: 'production',
   SESSION_SECRET: '9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b',
+  BREAK_GLASS_PASSPHRASE: 'SecureBreakGlassPassphrase123!',
   ENABLE_DEMO_AUTH: 'false',
   INTUNE_DATA_SOURCE: 'graph',
   DATABASE_URL: 'postgresql://intune_admin:StrongPass!23@pg-intune.postgres.database.azure.com:5432/intune_um?sslmode=require',
