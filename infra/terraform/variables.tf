@@ -80,6 +80,42 @@ variable "allow_public_postgres_access" {
   default     = false
 }
 
+variable "vnet_address_space" {
+  description = "Primary CIDR address space for the isolated Azure Virtual Network"
+  type        = string
+  default     = "10.40.0.0/16"
+}
+
+variable "container_apps_subnet_prefix" {
+  description = "Delegated subnet CIDR for Azure Container Apps Environment (/23 minimum)"
+  type        = string
+  default     = "10.40.0.0/23"
+}
+
+variable "postgres_subnet_prefix" {
+  description = "Delegated subnet CIDR for private Azure PostgreSQL Flexible Server"
+  type        = string
+  default     = "10.40.2.0/24"
+}
+
+variable "private_endpoints_subnet_prefix" {
+  description = "Subnet CIDR for Azure Key Vault and DR Storage Private Endpoints"
+  type        = string
+  default     = "10.40.3.0/24"
+}
+
+variable "internal_only_ingress" {
+  description = "Set true to restrict Container Apps Environment ingress to VNet-internal traffic only (behind Front Door / App Gateway)"
+  type        = bool
+  default     = false
+}
+
+variable "backup_encryption_key" {
+  description = "Master passphrase stored in Key Vault for AES-256-GCM DR backups and cold audit archiving"
+  type        = string
+  sensitive   = true
+}
+
 variable "alert_email" {
   description = "Operations email address for Azure Monitor production alerts"
   type        = string

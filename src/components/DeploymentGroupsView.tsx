@@ -187,7 +187,9 @@ export const DeploymentGroupsView: React.FC<DeploymentGroupsViewProps> = ({
                       <span className="text-slate-500 dark:text-slate-400">{device.department}</span>
                     </td>
                     <td className="py-2.5 px-4 font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                      {device.windowsEdition.replace('Windows ', 'Win')} {device.windowsVersion} ({device.osBuild})
+                      {device.windowsEdition === 'Unknown'
+                        ? `Unknown OS (${device.osBuild})`
+                        : `${device.windowsEdition.replace('Windows ', 'Win')} ${device.windowsVersion} (${device.osBuild})`}
                     </td>
                     <td className="py-2.5 px-4 whitespace-nowrap">
                       <UpdateStatusText value={device.updateStatus} />

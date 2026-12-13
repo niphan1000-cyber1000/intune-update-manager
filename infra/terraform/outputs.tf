@@ -3,9 +3,24 @@ output "container_app_url" {
   value       = "https://${azurerm_container_app.app.ingress[0].fqdn}"
 }
 
+output "vnet_id" {
+  description = "Isolated Azure Virtual Network ID"
+  value       = azurerm_virtual_network.main.id
+}
+
+output "acr_login_server" {
+  description = "Azure Container Registry login server (Managed Identity AcrPull enabled)"
+  value       = azurerm_container_registry.acr.login_server
+}
+
 output "postgres_server_fqdn" {
-  description = "Azure PostgreSQL Flexible Server FQDN"
+  description = "Azure PostgreSQL Flexible Server private FQDN"
   value       = azurerm_postgresql_flexible_server.postgres.fqdn
+}
+
+output "postgres_private_dns_zone" {
+  description = "Private DNS zone for Azure PostgreSQL Flexible Server"
+  value       = azurerm_private_dns_zone.postgres.name
 }
 
 output "key_vault_uri" {
@@ -14,8 +29,13 @@ output "key_vault_uri" {
 }
 
 output "container_app_principal_id" {
-  description = "Managed Identity Principal ID of the Azure Container App"
-  value       = azurerm_container_app.app.identity[0].principal_id
+  description = "User-Assigned Managed Identity Principal ID of the Azure Container App"
+  value       = azurerm_user_assigned_identity.app.principal_id
+}
+
+output "container_app_identity_id" {
+  description = "User-Assigned Managed Identity Resource ID"
+  value       = azurerm_user_assigned_identity.app.id
 }
 
 output "dr_backup_storage_account" {

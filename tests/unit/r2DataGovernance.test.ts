@@ -123,8 +123,8 @@ describe('R2 Data Governance Suite (R2.1 – R2.5)', () => {
 
   it('R2.2: discovers ordered SQL migrations with SHA-256 checksums and rejects checksum tampering', () => {
     const migrations = discoverMigrations();
-    expect(migrations.length).toBeGreaterThanOrEqual(3);
-    expect(migrations.map((m) => m.filename.slice(0, 3))).toEqual(['001', '002', '003']);
+    expect(migrations.length).toBeGreaterThanOrEqual(4);
+    expect(migrations.map((m) => m.filename.slice(0, 3))).toEqual(['001', '002', '003', '004']);
     for (const m of migrations) {
       expect(m.checksumSha256).toMatch(/^[a-f0-9]{64}$/);
       expect(m.sql.length).toBeGreaterThan(20);
@@ -307,18 +307,20 @@ describe('R2 Data Governance Suite (R2.1 – R2.5)', () => {
     expect(adminRun.body.report).toBeDefined();
   });
 
-  it('R2.4: backup/restore scripts and Terraform configure AES-256 encryption and Azure Blob storage', () => {
+  it('R2.4: backup/restore scripts and Terraform configure authenticated AES-256-GCM encryption and private Azure Blob storage', () => {
     const backupScript = fs.readFileSync(path.resolve('scripts/dr-backup.sh'), 'utf8');
     const restoreScript = fs.readFileSync(path.resolve('scripts/dr-restore.sh'), 'utf8');
     const verifyScript = fs.readFileSync(path.resolve('scripts/dr-verify.sh'), 'utf8');
     const tfMain = fs.readFileSync(path.resolve('infra/terraform/main.tf'), 'utf8');
 
-    expect(backupScript).toContain('aes-256-cbc -pbkdf2 -iter 200000');
+    expect(backupScript).toContain('dr-crypto.mjs');
+    expect(backupScript).toContain('aes-256-gcm-scrypt');
     expect(backupScript).toContain('BACKUP_ENCRYPTION_KEY');
     expect(backupScript).toContain('manifest.json');
     expect(backupScript).toContain('az storage blob upload');
     expect(restoreScript).toContain('sha256sum -c');
-    expect(restoreScript).toContain('openssl enc -d -aes-256-cbc');
+    expect(restoreScript).toContain('isAesGcmArchive');
+    expect(restoreScript).toContain('dr-crypto.mjs');
     expect(restoreScript).toContain('npm run db:migrate:status');
     expect(verifyScript).toContain('drVerify.ts');
 

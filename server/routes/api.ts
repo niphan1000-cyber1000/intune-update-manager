@@ -691,9 +691,11 @@ apiRouter.get('/dashboard/overview', requireAuth, async (_req: AuthenticatedRequ
   ).length;
   const failedUpdates = devices.filter((d) => d.updateStatus === 'Failed').length;
   const staleDevices = devices.filter((d) => d.updateStatus === 'Stale (>90d)').length;
+  const unknownDevices = devices.filter((d) => d.updateStatus === 'Unknown' || d.complianceStatus === 'Unknown').length;
+  const unassignedGroupDevices = devices.filter((d) => d.deploymentGroup === 'Unassigned').length;
   const compliantDevices = devices.filter((d) => d.complianceStatus === 'Compliant').length;
   const compliancePercentage = totalDevices > 0 ? Number(((compliantDevices / totalDevices) * 100).toFixed(1)) : 0;
-  const win11EligibleCount = devices.filter((d) => d.windowsEdition.startsWith('Windows 10') && d.windows11Eligible).length;
+  const win11EligibleCount = devices.filter((d) => d.windowsEdition.startsWith('Windows 10') && d.windows11Eligible === true).length;
 
   const pct = (cnt: number) => (totalDevices > 0 ? Number(((cnt / totalDevices) * 100).toFixed(1)) : 0);
 
@@ -711,7 +713,10 @@ apiRouter.get('/dashboard/overview', requireAuth, async (_req: AuthenticatedRequ
 
   const versionMap = new Map<string, number>();
   for (const d of devices) {
-    const label = `${d.windowsEdition.startsWith('Windows 11') ? 'Win 11' : 'Win 10'} ${d.windowsVersion}`;
+    const label =
+      d.windowsVersion === 'Unknown' || d.windowsEdition === 'Unknown'
+        ? 'Unknown OS'
+        : `${d.windowsEdition.startsWith('Windows 11') ? 'Win 11' : 'Win 10'} ${d.windowsVersion}`;
     versionMap.set(label, (versionMap.get(label) ?? 0) + 1);
   }
   const versionDistribution = Array.from(versionMap.entries()).map(([version, count]) => ({
@@ -721,20 +726,45 @@ apiRouter.get('/dashboard/overview', requireAuth, async (_req: AuthenticatedRequ
   }));
 
   const featureCompliance = [
-    { name: 'On Target Version', value: devices.filter((d) => d.windowsVersion === d.targetVersion).length, color: '#0284C7' },
+    {
+      name: 'On Target Version',
+      value: devices.filter(
+        (d) =>
+          d.windowsVersion !== 'Unknown' &&
+          d.targetVersion !== 'Unassigned' &&
+          d.windowsVersion === d.targetVersion
+      ).length,
+      color: '#0284C7',
+    },
     {
       name: 'Upgrade In Progress',
       value: devices.filter(
-        (d) => d.windowsVersion !== d.targetVersion && d.updateStatus !== 'Failed' && d.updateStatus !== 'Stale (>90d)'
+        (d) =>
+          d.windowsVersion !== 'Unknown' &&
+          d.targetVersion !== 'Unassigned' &&
+          d.windowsVersion !== d.targetVersion &&
+          d.updateStatus !== 'Failed' &&
+          d.updateStatus !== 'Stale (>90d)'
       ).length,
       color: '#D97706',
     },
     {
       name: 'Blocked / Failed / Stale',
       value: devices.filter(
-        (d) => d.windowsVersion !== d.targetVersion && (d.updateStatus === 'Failed' || d.updateStatus === 'Stale (>90d)')
+        (d) =>
+          d.windowsVersion !== 'Unknown' &&
+          d.targetVersion !== 'Unassigned' &&
+          d.windowsVersion !== d.targetVersion &&
+          (d.updateStatus === 'Failed' || d.updateStatus === 'Stale (>90d)')
       ).length,
       color: '#DC2626',
+    },
+    {
+      name: 'Telemetry Unknown',
+      value: devices.filter(
+        (d) => d.windowsVersion === 'Unknown' || d.targetVersion === 'Unassigned'
+      ).length,
+      color: '#64748B',
     },
   ];
 
@@ -766,6 +796,8 @@ apiRouter.get('/dashboard/overview', requireAuth, async (_req: AuthenticatedRequ
       pendingUpdates,
       failedUpdates,
       staleDevices,
+      unknownDevices,
+      unassignedGroupDevices,
       compliantDevices,
       compliancePercentage,
       slaTargetPercent: settings.complianceSlaTargetPercent,
@@ -1856,7 +1888,9 @@ apiRouter.get('/compliance', requireAuth, async (_req: AuthenticatedRequest, res
 
   const nonCompliantDevices = devices.filter((d) => d.complianceStatus !== 'Compliant');
   const failedDevices = devices.filter((d) => d.updateStatus === 'Failed');
-  const staleDevices = devices.filter((d) => d.daysSinceCheckIn >= settings.staleDeviceThresholdDays);
+  const staleDevices = devices.filter(
+    (d) => d.daysSinceCheckIn !== null && d.daysSinceCheckIn >= settings.staleDeviceThresholdDays
+  );
 
   const errorMap = new Map<string, { code: string; count: number; message: string; devices: string[] }>();
   for (const d of failedDevices) {
@@ -1895,6 +1929,7 @@ apiRouter.get('/compliance', requireAuth, async (_req: AuthenticatedRequest, res
       compliantCount: devices.length - nonCompliantDevices.length,
       nonCompliantCount: nonCompliantDevices.filter((d) => d.complianceStatus === 'Non-compliant').length,
       gracePeriodCount: nonCompliantDevices.filter((d) => d.complianceStatus === 'In grace period').length,
+      unknownCount: nonCompliantDevices.filter((d) => d.complianceStatus === 'Unknown').length,
       failedCount: failedDevices.length,
       staleCount: staleDevices.length,
       slaTargetPercent: settings.complianceSlaTargetPercent,
@@ -1959,8 +1994,10 @@ async function buildReportRows(
             'OS Build': d.osBuild,
             'Update Status': d.updateStatus,
             'Error Code': d.lastErrorCode || 'N/A (Stale Check-In)',
-            'Diagnostic Details': d.lastErrorMessage || `No check-in for ${d.daysSinceCheckIn} days`,
-            'Last Check-In (UTC)': d.lastCheckIn,
+            'Diagnostic Details':
+              d.lastErrorMessage ||
+              (d.daysSinceCheckIn !== null ? `No check-in for ${d.daysSinceCheckIn} days` : 'Last check-in timestamp unknown'),
+            'Last Check-In (UTC)': d.lastCheckIn ?? 'Unknown',
           })),
       };
     case 'versions':
@@ -1973,8 +2010,9 @@ async function buildReportRows(
           'Current Version': d.windowsVersion,
           'OS Build': d.osBuild,
           'Target Version': d.targetVersion,
-          'Windows 11 Eligible': d.windows11Eligible ? 'Yes' : 'No',
-          'BitLocker Encrypted': d.bitLockerEncrypted ? 'Yes' : 'No',
+          'Windows 11 Eligible': d.hardwareReadiness?.status ?? 'Unknown',
+          'TPM Status': d.hardwareReadiness?.tpmStatus ?? 'Unknown',
+          'BitLocker Status': d.bitLockerStatus ?? 'Unknown',
           'Update Ring': d.ringName,
         })),
       };
@@ -2011,8 +2049,10 @@ async function buildReportRows(
           'Update Status': d.updateStatus,
           'Compliance Status': d.complianceStatus,
           'Security State': d.securityState,
+          'BitLocker Status': d.bitLockerStatus ?? 'Unknown',
+          'Hardware Readiness': d.hardwareReadiness?.status ?? 'Unknown',
           'Pending Updates': d.pendingUpdatesCount,
-          'Last Check-In (UTC)': d.lastCheckIn,
+          'Last Check-In (UTC)': d.lastCheckIn ?? 'Unknown',
         })),
       };
   }

@@ -36,9 +36,15 @@ else
     const combined = files.map(f => fs.readFileSync(path.join(dir, f), "utf8")).join("\n");
     const checks = [
       ["azurerm provider", /provider\s+"azurerm"/],
+      ["Isolated VNet", /resource\s+"azurerm_virtual_network"\s+"main"/],
+      ["Private Postgres delegated subnet", /delegated_subnet_id\s+=\s+azurerm_subnet\.postgres\.id/],
+      ["Private DNS zone for Postgres", /privatelink\.postgres\.database\.azure\.com/],
       ["TLS secure transport ON", /require_secure_transport/],
       ["Key Vault RBAC enabled", /rbac_authorization_enabled\s*=\s*true/],
       ["Key Vault network ACL Deny", /network_acls\s*\{[\s\S]*default_action\s*=\s*"Deny"/],
+      ["Container App Key Vault secret reference", /key_vault_secret_id\s+=/],
+      ["ACR admin password disabled", /admin_enabled\s+=\s+false/],
+      ["Managed Identity AcrPull", /role_definition_name\s*=\s*"AcrPull"/],
       ["No insecure Container App ingress", /allow_insecure_connections\s*=\s*false/],
       ["Storage HTTPS only", /https_traffic_only_enabled\s*=\s*true/],
       ["Storage public network access disabled", /public_network_access_enabled\s*=\s*false/],

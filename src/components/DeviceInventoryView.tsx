@@ -2,9 +2,11 @@ import {
   AlertCircle,
   ChevronRight,
   Download,
+  HelpCircle,
   Laptop,
   RotateCcw,
   Search,
+  ShieldAlert,
   ShieldCheck,
   X,
 } from 'lucide-react';
@@ -135,6 +137,7 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
           <option value="Pending install">Pending install</option>
           <option value="Failed">Failed</option>
           <option value="Stale (>90d)">Stale (&gt;90d)</option>
+          <option value="Unknown">Unknown</option>
         </select>
 
         <select
@@ -147,6 +150,7 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
           <option value="Compliant">Compliant</option>
           <option value="In grace period">In grace period</option>
           <option value="Non-compliant">Non-compliant</option>
+          <option value="Unknown">Unknown</option>
         </select>
 
         <select
@@ -159,6 +163,7 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
           <option value="Pilot">Pilot</option>
           <option value="Production">Production</option>
           <option value="Critical Systems">Critical Systems</option>
+          <option value="Unassigned">Unassigned</option>
         </select>
 
         <select
@@ -171,6 +176,7 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
           <option value="24H2">24H2</option>
           <option value="23H2">23H2</option>
           <option value="22H2">22H2</option>
+          <option value="Unknown">Unknown</option>
         </select>
 
         {hasFilters && (
@@ -256,16 +262,22 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
                         {device.deploymentGroup}
                       </td>
                       <td className="py-2.5 px-4 whitespace-nowrap font-mono tabular-nums text-slate-600 dark:text-slate-400">
-                        {new Date(device.lastCheckIn).toLocaleString('en-GB', {
-                          month: 'short',
-                          day: '2-digit',
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}
-                        {device.daysSinceCheckIn > 0 && (
-                          <div className="text-[11px] text-amber-700 dark:text-amber-400">
-                            {device.daysSinceCheckIn}d ago
-                          </div>
+                        {device.lastCheckIn ? (
+                          <>
+                            {new Date(device.lastCheckIn).toLocaleString('en-GB', {
+                              month: 'short',
+                              day: '2-digit',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                            {device.daysSinceCheckIn !== null && device.daysSinceCheckIn > 0 && (
+                              <div className="text-[11px] text-amber-700 dark:text-amber-400">
+                                {device.daysSinceCheckIn}d ago
+                              </div>
+                            )}
+                          </>
+                        ) : (
+                          <span className="text-slate-400 dark:text-slate-500">Unknown</span>
                         )}
                       </td>
                       <td className="py-2.5 px-4 whitespace-nowrap">
@@ -386,17 +398,81 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
                 <div>
                   <div className="text-slate-500 dark:text-slate-400">BitLocker Encryption</div>
                   <div className="font-medium text-slate-900 dark:text-slate-100 mt-0.5 flex items-center gap-1">
-                    <ShieldCheck className={`w-3.5 h-3.5 ${selectedDevice.bitLockerEncrypted ? 'text-emerald-600' : 'text-red-600'}`} />
-                    {selectedDevice.bitLockerEncrypted ? 'Encrypted (TPM 2.0)' : 'Not Encrypted'}
+                    {selectedDevice.bitLockerStatus === 'Encrypted' ? (
+                      <>
+                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                        <span>Encrypted</span>
+                      </>
+                    ) : selectedDevice.bitLockerStatus === 'Not Encrypted' ? (
+                      <>
+                        <ShieldAlert className="w-3.5 h-3.5 text-red-600" />
+                        <span>Not Encrypted</span>
+                      </>
+                    ) : (
+                      <>
+                        <HelpCircle className="w-3.5 h-3.5 text-slate-500" />
+                        <span>Unknown</span>
+                      </>
+                    )}
                   </div>
                 </div>
                 <div>
-                  <div className="text-slate-500 dark:text-slate-400">Windows 11 Eligibility</div>
+                  <div className="text-slate-500 dark:text-slate-400">Windows 11 Readiness</div>
                   <div className="font-medium text-slate-900 dark:text-slate-100 mt-0.5">
-                    {selectedDevice.windows11Eligible ? 'Eligible Hardware' : 'Hardware Replacement Required'}
+                    {selectedDevice.hardwareReadiness?.status ?? 'Unknown'}
                   </div>
                 </div>
               </div>
+
+              {/* Hardware Readiness Assessment */}
+              {selectedDevice.hardwareReadiness && (
+                <div className="p-3.5 rounded bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">
+                      Windows 11 Hardware Readiness Assessment
+                    </span>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {selectedDevice.hardwareReadiness.assessmentSource}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                    <div>
+                      <div className="text-slate-500 dark:text-slate-400">TPM</div>
+                      <div className="font-medium text-slate-800 dark:text-slate-200">
+                        {selectedDevice.hardwareReadiness.tpmStatus}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-500 dark:text-slate-400">Secure Boot</div>
+                      <div className="font-medium text-slate-800 dark:text-slate-200">
+                        {selectedDevice.hardwareReadiness.secureBootStatus}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-500 dark:text-slate-400">CPU</div>
+                      <div className="font-medium text-slate-800 dark:text-slate-200">
+                        {selectedDevice.hardwareReadiness.cpuCompatible === true
+                          ? 'Compatible'
+                          : selectedDevice.hardwareReadiness.cpuCompatible === false
+                          ? 'Unsupported'
+                          : 'Unknown'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-500 dark:text-slate-400">RAM / Storage</div>
+                      <div className="font-mono text-slate-800 dark:text-slate-200">
+                        {selectedDevice.hardwareReadiness.ramGb !== null
+                          ? `${selectedDevice.hardwareReadiness.ramGb} GB`
+                          : 'N/A'}{' '}
+                        /{' '}
+                        {selectedDevice.hardwareReadiness.storageFreeGb !== null
+                          ? `${selectedDevice.hardwareReadiness.storageFreeGb} GB`
+                          : 'N/A'}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Device Update History */}
               <div>

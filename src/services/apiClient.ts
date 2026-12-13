@@ -62,6 +62,8 @@ export interface DashboardOverviewResponse {
     pendingUpdates: number;
     failedUpdates: number;
     staleDevices: number;
+    unknownDevices?: number;
+    unassignedGroupDevices?: number;
     compliantDevices: number;
     compliancePercentage: number;
     slaTargetPercent: number;
@@ -114,6 +116,7 @@ export interface ComplianceResponse {
     compliantCount: number;
     nonCompliantCount: number;
     gracePeriodCount: number;
+    unknownCount?: number;
     failedCount: number;
     staleCount: number;
     slaTargetPercent: number;

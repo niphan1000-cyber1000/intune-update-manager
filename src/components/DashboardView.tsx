@@ -134,6 +134,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
             {kpis.win11EligibleCount} Win 10 eligible for Win 11
+            {kpis.unassignedGroupDevices ? ` · ${kpis.unassignedGroupDevices} unassigned` : ''}
           </div>
         </button>
 

@@ -9,6 +9,7 @@ import {
 import type {
   AdminRole,
   AuditLogEntry,
+  BitLockerStatus,
   ComplianceTrendPoint,
   DeploymentGroup,
   DeploymentGroupType,
@@ -16,6 +17,7 @@ import type {
   DriverUpdatePolicy,
   FeatureUpdatePolicy,
   GraphSyncJob,
+  HardwareReadinessAssessment,
   ManagedWindowsDevice,
   NotificationAlert,
   PolicyChangeRequest,
@@ -26,6 +28,7 @@ import type {
   SessionUser,
   SystemSettings,
   UpdateRingPolicy,
+  Win11EligibilityStatus,
 } from '../types.ts';
 import { getPool } from './pool.ts';
 
@@ -155,7 +158,14 @@ let previewAuditTestHook: ((entry: AuditLogEntry) => void) | null = null;
 
 function safeIso(d: Date | string | null | undefined, fallback = new Date().toISOString()): string {
   if (!d) return fallback;
-  return new Date(d).toISOString();
+  const ms = new Date(d).getTime();
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : fallback;
+}
+
+function safeIsoNullable(d: Date | string | null | undefined): string | null {
+  if (!d) return null;
+  const ms = new Date(d).getTime();
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
 async function insertAuditLogOnExecutor(
@@ -703,8 +713,8 @@ export const repository = {
           windows_version: ManagedWindowsDevice['windowsVersion'];
           os_build: string;
           target_version: string;
-          last_check_in: Date;
-          days_since_check_in: number;
+          last_check_in: Date | null;
+          days_since_check_in: number | null;
           update_status: ManagedWindowsDevice['updateStatus'];
           compliance_status: ManagedWindowsDevice['complianceStatus'];
           security_state: ManagedWindowsDevice['securityState'];
@@ -714,14 +724,17 @@ export const repository = {
           pending_updates_count: number;
           last_error_code: string | null;
           last_error_message: string | null;
-          bitlocker_encrypted: boolean;
-          windows11_eligible: boolean;
+          bitlocker_encrypted: boolean | null;
+          bitlocker_status: BitLockerStatus | null;
+          windows11_eligible: boolean | null;
+          win11_eligibility_status: Win11EligibilityStatus | null;
+          hardware_readiness_json: HardwareReadinessAssessment | null;
         }>(
           `SELECT id, intune_device_id, azure_ad_device_id, device_name, assigned_user, user_principal_name,
                   department, windows_edition, windows_version, os_build, target_version, last_check_in,
                   days_since_check_in, update_status, compliance_status, security_state, deployment_group_id,
                   deployment_group, ring_name, pending_updates_count, last_error_code, last_error_message,
-                  bitlocker_encrypted, windows11_eligible
+                  bitlocker_encrypted, bitlocker_status, windows11_eligible, win11_eligibility_status, hardware_readiness_json
            FROM managed_devices WHERE deleted_at IS NULL ORDER BY device_name ASC`
         );
 
@@ -751,36 +764,73 @@ export const repository = {
           histByDevice.set(h.device_id, arr);
         }
 
-        return devRes.rows.map((r) => ({
-          id: r.id,
-          deviceId: r.intune_device_id,
-          azureAdDeviceId: r.azure_ad_device_id,
-          deviceName: r.device_name,
-          assignedUser: r.assigned_user,
-          userPrincipalName: r.user_principal_name,
-          department: r.department,
-          windowsEdition: r.windows_edition,
-          windowsVersion: r.windows_version,
-          osBuild: r.os_build,
-          targetVersion: r.target_version,
-          lastCheckIn: safeIso(r.last_check_in),
-          daysSinceCheckIn: Math.max(
-            r.days_since_check_in,
-            Math.floor((Date.now() - new Date(r.last_check_in).getTime()) / (24 * 60 * 60 * 1000))
-          ),
-          updateStatus: r.update_status,
-          complianceStatus: r.compliance_status,
-          securityState: r.security_state,
-          deploymentGroupId: r.deployment_group_id ?? 'grp-prod',
-          deploymentGroup: r.deployment_group,
-          ringName: r.ring_name,
-          pendingUpdatesCount: r.pending_updates_count,
-          lastErrorCode: r.last_error_code ?? undefined,
-          lastErrorMessage: r.last_error_message ?? undefined,
-          bitLockerEncrypted: r.bitlocker_encrypted,
-          windows11Eligible: r.windows11_eligible,
-          updateHistory: histByDevice.get(r.id) ?? [],
-        }));
+        return devRes.rows.map((r) => {
+          const lastCheckIn = safeIsoNullable(r.last_check_in);
+          const daysSinceCheckIn =
+            lastCheckIn !== null
+              ? Math.max(
+                  r.days_since_check_in ?? 0,
+                  Math.floor((Date.now() - new Date(lastCheckIn).getTime()) / (24 * 60 * 60 * 1000))
+                )
+              : null;
+          const bitLockerEncrypted = r.bitlocker_encrypted ?? null;
+          const bitLockerStatus: BitLockerStatus =
+            r.bitlocker_status ??
+            (bitLockerEncrypted === true
+              ? 'Encrypted'
+              : bitLockerEncrypted === false
+              ? 'Not Encrypted'
+              : 'Unknown');
+          const windows11Eligible = r.windows11_eligible ?? null;
+          const eligibilityStatus: Win11EligibilityStatus =
+            r.win11_eligibility_status ??
+            (r.windows_edition.startsWith('Windows 11')
+              ? 'Already Windows 11'
+              : windows11Eligible === true
+              ? 'Eligible'
+              : windows11Eligible === false
+              ? 'Not Eligible'
+              : 'Unknown');
+          const hardwareReadiness: HardwareReadinessAssessment = r.hardware_readiness_json ?? {
+            status: eligibilityStatus,
+            tpmStatus: 'Unknown',
+            secureBootStatus: 'Unknown',
+            cpuCompatible: null,
+            ramGb: null,
+            storageFreeGb: null,
+            assessmentSource: 'Database Record',
+          };
+
+          return {
+            id: r.id,
+            deviceId: r.intune_device_id,
+            azureAdDeviceId: r.azure_ad_device_id,
+            deviceName: r.device_name,
+            assignedUser: r.assigned_user,
+            userPrincipalName: r.user_principal_name,
+            department: r.department,
+            windowsEdition: r.windows_edition,
+            windowsVersion: r.windows_version,
+            osBuild: r.os_build,
+            targetVersion: r.target_version,
+            lastCheckIn,
+            daysSinceCheckIn,
+            updateStatus: r.update_status,
+            complianceStatus: r.compliance_status,
+            securityState: r.security_state,
+            deploymentGroupId: r.deployment_group_id ?? '',
+            deploymentGroup: r.deployment_group || 'Unassigned',
+            ringName: r.ring_name,
+            pendingUpdatesCount: r.pending_updates_count,
+            lastErrorCode: r.last_error_code ?? undefined,
+            lastErrorMessage: r.last_error_message ?? undefined,
+            bitLockerEncrypted,
+            bitLockerStatus,
+            windows11Eligible,
+            hardwareReadiness,
+            updateHistory: histByDevice.get(r.id) ?? [],
+          };
+        });
       } catch (err) {
         rethrowIfStrict('listDevices', err);
       }
@@ -1348,8 +1398,9 @@ export const repository = {
                department, windows_edition, windows_version, os_build, target_version, last_check_in,
                days_since_check_in, update_status, compliance_status, security_state, deployment_group_id,
                deployment_group, ring_name, pending_updates_count, last_error_code, last_error_message,
-               bitlocker_encrypted, windows11_eligible, deleted_at, synced_from_graph_at
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,NULL,NOW())
+               bitlocker_encrypted, bitlocker_status, windows11_eligible, win11_eligibility_status,
+               hardware_readiness_json, deleted_at, synced_from_graph_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27::jsonb,NULL,NOW())
              ON CONFLICT (intune_device_id) DO UPDATE SET
                azure_ad_device_id = EXCLUDED.azure_ad_device_id,
                device_name = EXCLUDED.device_name,
@@ -1369,8 +1420,13 @@ export const repository = {
                deployment_group = EXCLUDED.deployment_group,
                ring_name = EXCLUDED.ring_name,
                pending_updates_count = EXCLUDED.pending_updates_count,
+               last_error_code = EXCLUDED.last_error_code,
+               last_error_message = EXCLUDED.last_error_message,
                bitlocker_encrypted = EXCLUDED.bitlocker_encrypted,
+               bitlocker_status = EXCLUDED.bitlocker_status,
                windows11_eligible = EXCLUDED.windows11_eligible,
+               win11_eligibility_status = EXCLUDED.win11_eligibility_status,
+               hardware_readiness_json = EXCLUDED.hardware_readiness_json,
                deleted_at = NULL,
                synced_from_graph_at = NOW()`,
             [
@@ -1385,19 +1441,22 @@ export const repository = {
               dev.windowsVersion,
               dev.osBuild,
               dev.targetVersion,
-              new Date(dev.lastCheckIn),
+              dev.lastCheckIn ? new Date(dev.lastCheckIn) : null,
               dev.daysSinceCheckIn,
               dev.updateStatus,
               dev.complianceStatus,
               dev.securityState,
-              dev.deploymentGroupId,
+              dev.deploymentGroupId || null,
               dev.deploymentGroup,
               dev.ringName,
               dev.pendingUpdatesCount,
               dev.lastErrorCode ?? null,
               dev.lastErrorMessage ?? null,
               dev.bitLockerEncrypted,
+              dev.bitLockerStatus,
               dev.windows11Eligible,
+              dev.hardwareReadiness.status,
+              JSON.stringify(dev.hardwareReadiness),
             ]
           );
         }

@@ -73,7 +73,9 @@ export const ComplianceView: React.FC = () => {
           <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-slate-800 dark:text-slate-200">
             {summary.staleCount}
           </div>
-          <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Verify physical asset status</div>
+          <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            {summary.unknownCount ? `+${summary.unknownCount} unknown telemetry` : 'Verify physical asset status'}
+          </div>
         </div>
       </div>
 
@@ -198,8 +200,10 @@ export const ComplianceView: React.FC = () => {
                   <td className="py-2.5 px-4 text-slate-600 dark:text-slate-400">
                     {d.lastErrorCode ? (
                       <span className="font-mono text-red-700 dark:text-red-400">{d.lastErrorCode}</span>
-                    ) : d.daysSinceCheckIn > 90 ? (
+                    ) : d.daysSinceCheckIn !== null && d.daysSinceCheckIn > 90 ? (
                       `Stale check-in (${d.daysSinceCheckIn} days)`
+                    ) : d.complianceStatus === 'Unknown' ? (
+                      'Missing or unverified Graph sync / OS telemetry'
                     ) : (
                       'Within installation / restart grace window'
                     )}

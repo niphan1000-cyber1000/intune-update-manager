@@ -1,8 +1,10 @@
 import type {
   AuditLogEntry,
+  BitLockerStatus,
   DeploymentGroup,
   DriverUpdatePolicy,
   FeatureUpdatePolicy,
+  HardwareReadinessAssessment,
   ManagedWindowsDevice,
   NotificationAlert,
   PolicyConflictWarning,
@@ -31,7 +33,66 @@ export interface MockIntuneState {
   settings: SystemSettings;
 }
 
-const initialDevices: ManagedWindowsDevice[] = [
+type RawSeedDevice = Omit<ManagedWindowsDevice, 'bitLockerStatus' | 'hardwareReadiness'> & {
+  bitLockerStatus?: BitLockerStatus;
+  hardwareReadiness?: HardwareReadinessAssessment;
+};
+
+function hydrateSeedDevice(dev: RawSeedDevice): ManagedWindowsDevice {
+  const bitLockerStatus: BitLockerStatus =
+    dev.bitLockerStatus ??
+    (dev.bitLockerEncrypted === true ? 'Encrypted' : dev.bitLockerEncrypted === false ? 'Not Encrypted' : 'Unknown');
+  const isWin11 = dev.windowsEdition.startsWith('Windows 11');
+  const hardwareReadiness: HardwareReadinessAssessment =
+    dev.hardwareReadiness ??
+    (isWin11
+      ? {
+          status: 'Already Windows 11',
+          tpmStatus: 'TPM 2.0 Verified',
+          secureBootStatus: 'Enabled',
+          cpuCompatible: true,
+          ramGb: 16,
+          storageFreeGb: 180,
+          assessmentSource: 'Simulated Seed Hardware Inventory',
+        }
+      : dev.windows11Eligible === true
+      ? {
+          status: 'Eligible',
+          tpmStatus: 'TPM 2.0 Verified',
+          secureBootStatus: 'Enabled',
+          cpuCompatible: true,
+          ramGb: 16,
+          storageFreeGb: 112,
+          assessmentSource: 'Simulated Seed Hardware Inventory',
+        }
+      : dev.windows11Eligible === false
+      ? {
+          status: 'Not Eligible',
+          tpmStatus: 'TPM Missing / Unsupported',
+          secureBootStatus: 'Disabled',
+          cpuCompatible: false,
+          ramGb: 8,
+          storageFreeGb: 45,
+          assessmentSource: 'Simulated Seed Hardware Inventory',
+        }
+      : {
+          status: 'Unknown',
+          tpmStatus: 'Unknown',
+          secureBootStatus: 'Unknown',
+          cpuCompatible: null,
+          ramGb: null,
+          storageFreeGb: null,
+          assessmentSource: 'Not assessed',
+        });
+
+  return {
+    ...dev,
+    bitLockerStatus,
+    hardwareReadiness,
+  };
+}
+
+const rawInitialDevices: RawSeedDevice[] = [
   {
     id: 'dev-001',
     deviceId: 'int-9b8e11a0-4f21-4a91',
@@ -802,6 +863,8 @@ const initialDevices: ManagedWindowsDevice[] = [
     ],
   },
 ];
+
+const initialDevices: ManagedWindowsDevice[] = rawInitialDevices.map(hydrateSeedDevice);
 
 const initialRings: UpdateRingPolicy[] = [
   {

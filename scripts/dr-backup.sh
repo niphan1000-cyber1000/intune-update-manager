@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Intune Update Manager — AES-256-CBC Encrypted & Checksummed PostgreSQL Backup Script (R2.4)
+# Intune Update Manager — AES-256-GCM Encrypted & Checksummed PostgreSQL Backup Script (R2.4 / R4.1)
 # Usage:
 #   DATABASE_URL="postgres://..." BACKUP_ENCRYPTION_KEY="..." BACKUP_DIR="./backups" ./scripts/dr-backup.sh
 # Optional Azure Blob upload:
@@ -53,6 +53,8 @@ pg_dump "${DATABASE_URL}" \
   --no-privileges \
   --file="${TMP_DUMP}"
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 if [[ "${ALLOW_UNENCRYPTED}" == "true" ]]; then
   FINAL_FILE="${BACKUP_DIR}/${BASE_NAME}.dump"
   mv "${TMP_DUMP}" "${FINAL_FILE}"
@@ -60,12 +62,9 @@ if [[ "${ALLOW_UNENCRYPTED}" == "true" ]]; then
   ENCRYPTION_MODE="none"
 else
   FINAL_FILE="${BACKUP_DIR}/${BASE_NAME}.dump.enc"
-  echo "[DR Backup] Encrypting dump with OpenSSL AES-256-CBC + PBKDF2 (200,000 iterations)..."
-  openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
-    -in "${TMP_DUMP}" \
-    -out "${FINAL_FILE}" \
-    -pass env:BACKUP_ENCRYPTION_KEY
-  ENCRYPTION_MODE="aes-256-cbc-pbkdf2"
+  echo "[DR Backup] Encrypting dump with authenticated AES-256-GCM + scrypt (N=32768)..."
+  node "${SCRIPT_DIR}/dr-crypto.mjs" encrypt "${TMP_DUMP}" "${FINAL_FILE}"
+  ENCRYPTION_MODE="aes-256-gcm-scrypt"
 fi
 
 chmod 600 "${FINAL_FILE}"

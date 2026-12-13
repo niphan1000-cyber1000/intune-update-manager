@@ -101,6 +101,14 @@ export const ComplianceText: React.FC<StatusProps> = ({ value }) => {
       </span>
     );
   }
+  if (value === 'Unknown') {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-400 whitespace-nowrap">
+        <HelpCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+        <span>Unknown</span>
+      </span>
+    );
+  }
   return (
     <span className="inline-flex items-center gap-1.5 text-xs font-medium text-red-700 dark:text-red-400 whitespace-nowrap">
       <ShieldAlert className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />

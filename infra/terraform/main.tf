@@ -30,6 +30,127 @@ resource "azurerm_resource_group" "main" {
   }
 }
 
+# R4.1: Isolated Azure Virtual Network, Delegated Subnets & NSGs
+resource "azurerm_virtual_network" "main" {
+  name                = "vnet-intune-um-${var.environment}"
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+  address_space       = [var.vnet_address_space]
+
+  tags = {
+    application = "intune-update-manager"
+    environment = var.environment
+  }
+}
+
+resource "azurerm_subnet" "container_apps" {
+  name                 = "snet-container-apps"
+  resource_group_name  = azurerm_resource_group.main.name
+  virtual_network_name = azurerm_virtual_network.main.name
+  address_prefixes     = [var.container_apps_subnet_prefix]
+
+  delegation {
+    name = "container-apps-delegation"
+    service_delegation {
+      name    = "Microsoft.App/environments"
+      actions = ["Microsoft.Network/virtualNetworks/subnets/join/action"]
+    }
+  }
+}
+
+resource "azurerm_subnet" "postgres" {
+  name                 = "snet-postgres"
+  resource_group_name  = azurerm_resource_group.main.name
+  virtual_network_name = azurerm_virtual_network.main.name
+  address_prefixes     = [var.postgres_subnet_prefix]
+  service_endpoints    = ["Microsoft.Storage"]
+
+  delegation {
+    name = "postgres-flexible-delegation"
+    service_delegation {
+      name    = "Microsoft.DBforPostgreSQL/flexibleServers"
+      actions = ["Microsoft.Network/virtualNetworks/subnets/join/action"]
+    }
+  }
+}
+
+resource "azurerm_subnet" "private_endpoints" {
+  name                 = "snet-private-endpoints"
+  resource_group_name  = azurerm_resource_group.main.name
+  virtual_network_name = azurerm_virtual_network.main.name
+  address_prefixes     = [var.private_endpoints_subnet_prefix]
+}
+
+resource "azurerm_network_security_group" "postgres" {
+  name                = "nsg-psql-${var.environment}"
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+
+  security_rule {
+    name                       = "AllowContainerAppsPostgres"
+    priority                   = 100
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "5432"
+    source_address_prefix      = var.container_apps_subnet_prefix
+    destination_address_prefix = var.postgres_subnet_prefix
+  }
+
+  security_rule {
+    name                       = "DenyAllOtherInbound"
+    priority                   = 4096
+    direction                  = "Inbound"
+    access                     = "Deny"
+    protocol                   = "*"
+    source_port_range          = "*"
+    destination_port_range     = "*"
+    source_address_prefix      = "*"
+    destination_address_prefix = "*"
+  }
+}
+
+resource "azurerm_subnet_network_security_group_association" "postgres" {
+  subnet_id                 = azurerm_subnet.postgres.id
+  network_security_group_id = azurerm_network_security_group.postgres.id
+}
+
+resource "azurerm_network_security_group" "private_endpoints" {
+  name                = "nsg-pe-${var.environment}"
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+
+  security_rule {
+    name                       = "AllowVnetHttpsInbound"
+    priority                   = 100
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "443"
+    source_address_prefix      = var.container_apps_subnet_prefix
+    destination_address_prefix = var.private_endpoints_subnet_prefix
+  }
+
+  security_rule {
+    name                       = "DenyAllOtherInbound"
+    priority                   = 4096
+    direction                  = "Inbound"
+    access                     = "Deny"
+    protocol                   = "*"
+    source_port_range          = "*"
+    destination_port_range     = "*"
+    source_address_prefix      = "*"
+    destination_address_prefix = "*"
+  }
+}
+
+resource "azurerm_subnet_network_security_group_association" "private_endpoints" {
+  subnet_id                 = azurerm_subnet.private_endpoints.id
+  network_security_group_id = azurerm_network_security_group.private_endpoints.id
+}
+
 resource "azurerm_log_analytics_workspace" "logs" {
   name                = "law-intune-um-${var.environment}"
   location            = azurerm_resource_group.main.location
@@ -38,16 +159,46 @@ resource "azurerm_log_analytics_workspace" "logs" {
   retention_in_days   = var.environment == "production" ? 90 : 30
 }
 
+# R4.1: User-Assigned Managed Identity for Key Vault Secret References, ACR Pull & DR Blob Access
+resource "azurerm_user_assigned_identity" "app" {
+  name                = "id-intune-um-${var.environment}"
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+}
+
+# R4.1: Private Azure Container Registry (No static admin password; Managed Identity AcrPull)
+resource "azurerm_container_registry" "acr" {
+  name                          = substr(lower("acrintuneum${var.environment == "production" ? "prod" : "stg"}${var.resource_suffix}"), 0, 50)
+  resource_group_name           = azurerm_resource_group.main.name
+  location                      = azurerm_resource_group.main.location
+  sku                           = var.environment == "production" ? "Premium" : "Standard"
+  admin_enabled                 = false
+  anonymous_pull_enabled        = false
+  public_network_access_enabled = true
+
+  tags = {
+    application = "intune-update-manager"
+    environment = var.environment
+  }
+}
+
+resource "azurerm_role_assignment" "app_acr_pull" {
+  scope                = azurerm_container_registry.acr.id
+  role_definition_name = "AcrPull"
+  principal_id         = azurerm_user_assigned_identity.app.principal_id
+}
+
 resource "azurerm_key_vault" "secrets" {
-  name                        = substr("kv-intuneum-${var.environment}-${var.resource_suffix}", 0, 24)
-  location                    = azurerm_resource_group.main.location
-  resource_group_name         = azurerm_resource_group.main.name
-  tenant_id                   = var.azure_tenant_id
-  sku_name                    = "standard"
-  rbac_authorization_enabled  = true
-  purge_protection_enabled    = var.environment == "production"
-  soft_delete_retention_days  = 30
-  enabled_for_disk_encryption = false
+  name                          = substr("kv-intuneum-${var.environment}-${var.resource_suffix}", 0, 24)
+  location                      = azurerm_resource_group.main.location
+  resource_group_name           = azurerm_resource_group.main.name
+  tenant_id                     = var.azure_tenant_id
+  sku_name                      = "standard"
+  rbac_authorization_enabled    = true
+  purge_protection_enabled      = var.environment == "production"
+  soft_delete_retention_days    = 30
+  enabled_for_disk_encryption   = false
+  public_network_access_enabled = var.environment != "production"
 
   network_acls {
     default_action = "Deny"
@@ -55,7 +206,59 @@ resource "azurerm_key_vault" "secrets" {
   }
 }
 
-# Managed PostgreSQL 16 Flexible Server with automated backups & TLS enforcement
+resource "azurerm_private_dns_zone" "key_vault" {
+  name                = "privatelink.vaultcore.azure.net"
+  resource_group_name = azurerm_resource_group.main.name
+}
+
+resource "azurerm_private_dns_zone_virtual_network_link" "key_vault" {
+  name                  = "pdnslink-kv-${var.environment}"
+  resource_group_name   = azurerm_resource_group.main.name
+  private_dns_zone_name = azurerm_private_dns_zone.key_vault.name
+  virtual_network_id    = azurerm_virtual_network.main.id
+  registration_enabled  = false
+}
+
+resource "azurerm_private_endpoint" "key_vault" {
+  name                = "pe-kv-intune-um-${var.environment}"
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+  subnet_id           = azurerm_subnet.private_endpoints.id
+
+  private_service_connection {
+    name                           = "psc-key-vault"
+    private_connection_resource_id = azurerm_key_vault.secrets.id
+    subresource_names              = ["vault"]
+    is_manual_connection           = false
+  }
+
+  private_dns_zone_group {
+    name                 = "default"
+    private_dns_zone_ids = [azurerm_private_dns_zone.key_vault.id]
+  }
+}
+
+resource "azurerm_role_assignment" "app_kv_secrets_user" {
+  scope                = azurerm_key_vault.secrets.id
+  role_definition_name = "Key Vault Secrets User"
+  principal_id         = azurerm_user_assigned_identity.app.principal_id
+}
+
+# R4.1: Private DNS & Delegated VNet Integration for PostgreSQL 16 Flexible Server
+resource "azurerm_private_dns_zone" "postgres" {
+  name                = "privatelink.postgres.database.azure.com"
+  resource_group_name = azurerm_resource_group.main.name
+}
+
+resource "azurerm_private_dns_zone_virtual_network_link" "postgres" {
+  name                  = "pdnslink-psql-${var.environment}"
+  resource_group_name   = azurerm_resource_group.main.name
+  private_dns_zone_name = azurerm_private_dns_zone.postgres.name
+  virtual_network_id    = azurerm_virtual_network.main.id
+  registration_enabled  = false
+}
+
+# Managed PostgreSQL 16 Flexible Server with private VNet networking, automated backups & TLS enforcement
 resource "azurerm_postgresql_flexible_server" "postgres" {
   name                          = "psql-intune-um-${var.environment}-${var.resource_suffix}"
   resource_group_name           = azurerm_resource_group.main.name
@@ -68,6 +271,8 @@ resource "azurerm_postgresql_flexible_server" "postgres" {
   backup_retention_days         = var.environment == "production" ? 30 : 7
   geo_redundant_backup_enabled  = var.environment == "production"
   public_network_access_enabled = var.allow_public_postgres_access
+  delegated_subnet_id           = azurerm_subnet.postgres.id
+  private_dns_zone_id           = azurerm_private_dns_zone.postgres.id
 
   dynamic "high_availability" {
     for_each = var.environment == "production" ? toset(["zone-redundant"]) : toset([])
@@ -75,6 +280,8 @@ resource "azurerm_postgresql_flexible_server" "postgres" {
       mode = "ZoneRedundant"
     }
   }
+
+  depends_on = [azurerm_private_dns_zone_virtual_network_link.postgres]
 }
 
 resource "azurerm_postgresql_flexible_server_configuration" "require_ssl" {
@@ -90,11 +297,50 @@ resource "azurerm_postgresql_flexible_server_database" "app_db" {
   charset   = "utf8"
 }
 
+# R4.1: Key Vault Secrets referenced via Managed Identity (no raw secret values in Container App manifest)
+resource "azurerm_key_vault_secret" "database_url" {
+  name         = "database-url"
+  value        = "postgresql://${var.postgres_admin_username}:${urlencode(var.postgres_admin_password)}@${azurerm_postgresql_flexible_server.postgres.fqdn}:5432/${azurerm_postgresql_flexible_server_database.app_db.name}?sslmode=require"
+  key_vault_id = azurerm_key_vault.secrets.id
+  content_type = "application/x-connection-string"
+
+  depends_on = [azurerm_private_endpoint.key_vault]
+}
+
+resource "azurerm_key_vault_secret" "session_secret" {
+  name         = "session-secret"
+  value        = var.session_secret
+  key_vault_id = azurerm_key_vault.secrets.id
+  content_type = "text/plain"
+
+  depends_on = [azurerm_private_endpoint.key_vault]
+}
+
+resource "azurerm_key_vault_secret" "azure_client_secret" {
+  name         = "azure-client-secret"
+  value        = var.azure_client_secret
+  key_vault_id = azurerm_key_vault.secrets.id
+  content_type = "text/plain"
+
+  depends_on = [azurerm_private_endpoint.key_vault]
+}
+
+resource "azurerm_key_vault_secret" "backup_encryption_key" {
+  name         = "backup-encryption-key"
+  value        = var.backup_encryption_key
+  key_vault_id = azurerm_key_vault.secrets.id
+  content_type = "text/plain"
+
+  depends_on = [azurerm_private_endpoint.key_vault]
+}
+
 resource "azurerm_container_app_environment" "env" {
-  name                       = "cae-intune-um-${var.environment}"
-  location                   = azurerm_resource_group.main.location
-  resource_group_name        = azurerm_resource_group.main.name
-  log_analytics_workspace_id = azurerm_log_analytics_workspace.logs.id
+  name                           = "cae-intune-um-${var.environment}"
+  location                       = azurerm_resource_group.main.location
+  resource_group_name            = azurerm_resource_group.main.name
+  log_analytics_workspace_id     = azurerm_log_analytics_workspace.logs.id
+  infrastructure_subnet_id       = azurerm_subnet.container_apps.id
+  internal_load_balancer_enabled = var.internal_only_ingress
 }
 
 resource "azurerm_container_app" "app" {
@@ -104,22 +350,37 @@ resource "azurerm_container_app" "app" {
   revision_mode                = "Single"
 
   identity {
-    type = "SystemAssigned"
+    type         = "UserAssigned"
+    identity_ids = [azurerm_user_assigned_identity.app.id]
+  }
+
+  registry {
+    server   = azurerm_container_registry.acr.login_server
+    identity = azurerm_user_assigned_identity.app.id
   }
 
   secret {
-    name  = "database-url"
-    value = "postgresql://${var.postgres_admin_username}:${urlencode(var.postgres_admin_password)}@${azurerm_postgresql_flexible_server.postgres.fqdn}:5432/${azurerm_postgresql_flexible_server_database.app_db.name}?sslmode=require"
+    name                = "database-url"
+    key_vault_secret_id = azurerm_key_vault_secret.database_url.versionless_id
+    identity            = azurerm_user_assigned_identity.app.id
   }
 
   secret {
-    name  = "session-secret"
-    value = var.session_secret
+    name                = "session-secret"
+    key_vault_secret_id = azurerm_key_vault_secret.session_secret.versionless_id
+    identity            = azurerm_user_assigned_identity.app.id
   }
 
   secret {
-    name  = "azure-client-secret"
-    value = var.azure_client_secret
+    name                = "azure-client-secret"
+    key_vault_secret_id = azurerm_key_vault_secret.azure_client_secret.versionless_id
+    identity            = azurerm_user_assigned_identity.app.id
+  }
+
+  secret {
+    name                = "backup-encryption-key"
+    key_vault_secret_id = azurerm_key_vault_secret.backup_encryption_key.versionless_id
+    identity            = azurerm_user_assigned_identity.app.id
   }
 
   template {
@@ -176,6 +437,10 @@ resource "azurerm_container_app" "app" {
         name        = "AZURE_CLIENT_SECRET"
         secret_name = "azure-client-secret"
       }
+      env {
+        name        = "BACKUP_ENCRYPTION_KEY"
+        secret_name = "backup-encryption-key"
+      }
 
       liveness_probe {
         transport               = "HTTP"
@@ -198,7 +463,7 @@ resource "azurerm_container_app" "app" {
   }
 
   ingress {
-    external_enabled           = true
+    external_enabled           = !var.internal_only_ingress
     allow_insecure_connections = false
     target_port                = 3000
     traffic_weight {
@@ -206,15 +471,15 @@ resource "azurerm_container_app" "app" {
       percentage      = 100
     }
   }
+
+  depends_on = [
+    azurerm_role_assignment.app_kv_secrets_user,
+    azurerm_role_assignment.app_acr_pull,
+    azurerm_role_assignment.app_dr_storage_blob,
+  ]
 }
 
-resource "azurerm_role_assignment" "app_kv_secrets_user" {
-  scope                = azurerm_key_vault.secrets.id
-  role_definition_name = "Key Vault Secrets User"
-  principal_id         = azurerm_container_app.app.identity[0].principal_id
-}
-
-# Encrypted Azure Storage Account for DR PostgreSQL Backups & Cold Audit Archives (R2.3 / R2.4)
+# Encrypted Azure Storage Account for DR PostgreSQL Backups & Cold Audit Archives (R2.3 / R2.4 / R4.1)
 resource "azurerm_storage_account" "dr_backups" {
   name                              = substr(lower("stintuneum${var.environment == "production" ? "prod" : "stg"}${var.resource_suffix}"), 0, 24)
   resource_group_name               = azurerm_resource_group.main.name
@@ -256,8 +521,40 @@ resource "azurerm_storage_container" "dr_backups" {
   container_access_type = "private"
 }
 
+resource "azurerm_private_dns_zone" "storage_blob" {
+  name                = "privatelink.blob.core.windows.net"
+  resource_group_name = azurerm_resource_group.main.name
+}
+
+resource "azurerm_private_dns_zone_virtual_network_link" "storage_blob" {
+  name                  = "pdnslink-blob-${var.environment}"
+  resource_group_name   = azurerm_resource_group.main.name
+  private_dns_zone_name = azurerm_private_dns_zone.storage_blob.name
+  virtual_network_id    = azurerm_virtual_network.main.id
+  registration_enabled  = false
+}
+
+resource "azurerm_private_endpoint" "dr_storage_blob" {
+  name                = "pe-blob-intune-um-${var.environment}"
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+  subnet_id           = azurerm_subnet.private_endpoints.id
+
+  private_service_connection {
+    name                           = "psc-dr-storage-blob"
+    private_connection_resource_id = azurerm_storage_account.dr_backups.id
+    subresource_names              = ["blob"]
+    is_manual_connection           = false
+  }
+
+  private_dns_zone_group {
+    name                 = "default"
+    private_dns_zone_ids = [azurerm_private_dns_zone.storage_blob.id]
+  }
+}
+
 resource "azurerm_role_assignment" "app_dr_storage_blob" {
   scope                = azurerm_storage_account.dr_backups.id
   role_definition_name = "Storage Blob Data Contributor"
-  principal_id         = azurerm_container_app.app.identity[0].principal_id
+  principal_id         = azurerm_user_assigned_identity.app.principal_id
 }

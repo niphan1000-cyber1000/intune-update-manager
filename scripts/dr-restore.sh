@@ -38,6 +38,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RESTORE_SOURCE="${BACKUP_FILE}"
 if [[ "${BACKUP_FILE}" == *.enc ]]; then
   if [[ -z "${BACKUP_ENCRYPTION_KEY:-}" ]]; then
@@ -46,11 +47,16 @@ if [[ "${BACKUP_FILE}" == *.enc ]]; then
   fi
   TMP_DECRYPTED="$(mktemp "/tmp/intune_um_restore.XXXXXX.dump")"
   chmod 600 "${TMP_DECRYPTED}"
-  echo "[DR Restore] Decrypting AES-256-CBC archive to ephemeral file..."
-  openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
-    -in "${BACKUP_FILE}" \
-    -out "${TMP_DECRYPTED}" \
-    -pass env:BACKUP_ENCRYPTION_KEY
+  if node -e 'import(process.argv[1]).then(m => process.exit(m.isAesGcmArchive(process.argv[2]) ? 0 : 1))' "${SCRIPT_DIR}/dr-crypto.mjs" "${BACKUP_FILE}"; then
+    echo "[DR Restore] Decrypting & verifying AES-256-GCM authenticated archive..."
+    node "${SCRIPT_DIR}/dr-crypto.mjs" decrypt "${BACKUP_FILE}" "${TMP_DECRYPTED}"
+  else
+    echo "[DR Restore] Decrypting legacy AES-256-CBC archive to ephemeral file..."
+    openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+      -in "${BACKUP_FILE}" \
+      -out "${TMP_DECRYPTED}" \
+      -pass env:BACKUP_ENCRYPTION_KEY
+  fi
   RESTORE_SOURCE="${TMP_DECRYPTED}"
 fi
 

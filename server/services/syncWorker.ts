@@ -1,11 +1,13 @@
 import crypto from 'crypto';
 import { repository } from '../db/repository.ts';
 import type {
+  BitLockerStatus,
   DeploymentGroup,
   DeploymentGroupType,
   DriverUpdatePolicy,
   FeatureUpdatePolicy,
   GraphSyncJob,
+  HardwareReadinessAssessment,
   ManagedWindowsDevice,
   QualityUpdatePolicy,
   UpdateRingPolicy,
@@ -42,6 +44,21 @@ interface RawGraphDevice {
   complianceState?: string;
   lastSyncDateTime?: string;
   isEncrypted?: boolean;
+  physicalMemoryInBytes?: number;
+  freeStorageSpaceInBytes?: number;
+  tpmSpecificationVersion?: string;
+  secureBootEnabled?: boolean;
+  processorArchitecture?: string;
+  cpuCompatible?: boolean;
+  windows11ReadinessStatus?: 'capable' | 'notCapable' | 'unknown' | 'upgraded';
+  hardwareInformation?: {
+    tpmSpecificationVersion?: string;
+    tpmVersion?: string;
+    secureBootEnabled?: boolean;
+    processorArchitecture?: string;
+    physicalMemoryInBytes?: number;
+    freeStorageSpaceInBytes?: number;
+  };
 }
 
 interface RawGraphWufbRing {
@@ -139,49 +156,189 @@ function deriveWindowsMetadata(osVersion?: string): {
   edition: ManagedWindowsDevice['windowsEdition'];
   version: ManagedWindowsDevice['windowsVersion'];
   osBuild: string;
-  win11Eligible: boolean;
+  majorBuild: number | null;
 } {
-  const build = osVersion?.trim() || '10.0.22631.0';
-  const parts = build.split('.');
-  const majorBuild = Number(parts[2] ?? '0');
+  const raw = osVersion?.trim();
+  if (!raw) {
+    return {
+      edition: 'Unknown',
+      version: 'Unknown',
+      osBuild: 'Unknown',
+      majorBuild: null,
+    };
+  }
+  const parts = raw.split('.');
+  const majorBuild = parts.length >= 3 ? Number(parts[2]) : NaN;
+  if (!Number.isFinite(majorBuild) || majorBuild <= 0) {
+    return {
+      edition: 'Unknown',
+      version: 'Unknown',
+      osBuild: raw,
+      majorBuild: null,
+    };
+  }
 
   if (majorBuild >= 26100) {
     return {
       edition: 'Windows 11 Enterprise',
       version: '24H2',
-      osBuild: build,
-      win11Eligible: true,
+      osBuild: raw,
+      majorBuild,
     };
   }
   if (majorBuild >= 22631) {
     return {
       edition: 'Windows 11 Enterprise',
       version: '23H2',
-      osBuild: build,
-      win11Eligible: true,
+      osBuild: raw,
+      majorBuild,
     };
   }
   if (majorBuild >= 22000) {
     return {
       edition: 'Windows 11 Pro',
       version: '22H2',
-      osBuild: build,
-      win11Eligible: true,
+      osBuild: raw,
+      majorBuild,
     };
   }
   if (majorBuild >= 19045) {
     return {
       edition: 'Windows 10 Enterprise',
       version: '22H2',
-      osBuild: build,
-      win11Eligible: true,
+      osBuild: raw,
+      majorBuild,
+    };
+  }
+  if (majorBuild >= 10240) {
+    return {
+      edition: 'Windows 10 Pro',
+      version: '21H2',
+      osBuild: raw,
+      majorBuild,
     };
   }
   return {
-    edition: 'Windows 10 Pro',
-    version: '21H2',
-    osBuild: build,
-    win11Eligible: false,
+    edition: 'Unknown',
+    version: 'Unknown',
+    osBuild: raw,
+    majorBuild: null,
+  };
+}
+
+function assessHardwareReadiness(
+  raw: RawGraphDevice,
+  majorBuild: number | null
+): {
+  windows11Eligible: boolean | null;
+  hardwareReadiness: HardwareReadinessAssessment;
+} {
+  const hw = raw.hardwareInformation;
+  const tpmRaw = (raw.tpmSpecificationVersion ?? hw?.tpmSpecificationVersion ?? hw?.tpmVersion ?? '').trim();
+  const tpmStatus: HardwareReadinessAssessment['tpmStatus'] = !tpmRaw
+    ? 'Unknown'
+    : tpmRaw.startsWith('2.')
+    ? 'TPM 2.0 Verified'
+    : 'TPM Missing / Unsupported';
+
+  const secureBootRaw = raw.secureBootEnabled ?? hw?.secureBootEnabled;
+  const secureBootStatus: HardwareReadinessAssessment['secureBootStatus'] =
+    secureBootRaw === true ? 'Enabled' : secureBootRaw === false ? 'Disabled' : 'Unknown';
+
+  const archRaw = (raw.processorArchitecture ?? hw?.processorArchitecture ?? '').trim().toLowerCase();
+  const cpuCompatible: boolean | null =
+    typeof raw.cpuCompatible === 'boolean'
+      ? raw.cpuCompatible
+      : archRaw === 'x86' || archRaw === 'arm'
+      ? false
+      : null;
+
+  const memBytes = raw.physicalMemoryInBytes ?? hw?.physicalMemoryInBytes;
+  const ramGb =
+    typeof memBytes === 'number' && Number.isFinite(memBytes) && memBytes > 0
+      ? Number((memBytes / 1024 ** 3).toFixed(1))
+      : null;
+
+  const freeBytes = raw.freeStorageSpaceInBytes ?? hw?.freeStorageSpaceInBytes;
+  const storageFreeGb =
+    typeof freeBytes === 'number' && Number.isFinite(freeBytes) && freeBytes >= 0
+      ? Number((freeBytes / 1024 ** 3).toFixed(1))
+      : null;
+
+  if (majorBuild !== null && majorBuild >= 22000) {
+    return {
+      windows11Eligible: true,
+      hardwareReadiness: {
+        status: 'Already Windows 11',
+        tpmStatus,
+        secureBootStatus,
+        cpuCompatible,
+        ramGb,
+        storageFreeGb,
+        assessmentSource: 'OS Build >= 22000 (Windows 11)',
+      },
+    };
+  }
+
+  const explicitStatus = raw.windows11ReadinessStatus;
+  const hasFailedSignal =
+    explicitStatus === 'notCapable' ||
+    tpmStatus === 'TPM Missing / Unsupported' ||
+    secureBootStatus === 'Disabled' ||
+    cpuCompatible === false ||
+    (ramGb !== null && ramGb < 4) ||
+    (storageFreeGb !== null && storageFreeGb < 64);
+
+  if (hasFailedSignal) {
+    return {
+      windows11Eligible: false,
+      hardwareReadiness: {
+        status: 'Not Eligible',
+        tpmStatus,
+        secureBootStatus,
+        cpuCompatible,
+        ramGb,
+        storageFreeGb,
+        assessmentSource: 'Graph Hardware Telemetry Check',
+      },
+    };
+  }
+
+  const allHardwareSignalsVerified =
+    tpmStatus === 'TPM 2.0 Verified' &&
+    secureBootStatus === 'Enabled' &&
+    cpuCompatible === true &&
+    ramGb !== null &&
+    ramGb >= 4 &&
+    storageFreeGb !== null &&
+    storageFreeGb >= 64;
+
+  if (explicitStatus === 'capable' || allHardwareSignalsVerified) {
+    return {
+      windows11Eligible: true,
+      hardwareReadiness: {
+        status: 'Eligible',
+        tpmStatus,
+        secureBootStatus,
+        cpuCompatible,
+        ramGb,
+        storageFreeGb,
+        assessmentSource: explicitStatus === 'capable' ? 'Intune Readiness Report' : 'Graph Hardware Telemetry Check',
+      },
+    };
+  }
+
+  return {
+    windows11Eligible: null,
+    hardwareReadiness: {
+      status: 'Unknown',
+      tpmStatus,
+      secureBootStatus,
+      cpuCompatible,
+      ramGb,
+      storageFreeGb,
+      assessmentSource: 'Not assessed (insufficient Graph hardware telemetry)',
+    },
   };
 }
 
@@ -214,40 +371,62 @@ export function normalizeGraphDevice(
   staleThresholdDays: number,
   groupMapping?: ResolvedDeviceGroupMapping
 ): ManagedWindowsDevice {
-  const lastCheckIn = raw.lastSyncDateTime ? new Date(raw.lastSyncDateTime).toISOString() : new Date().toISOString();
-  const daysSinceCheckIn = Math.max(
-    0,
-    Math.floor((Date.now() - new Date(lastCheckIn).getTime()) / (24 * 60 * 60 * 1000))
-  );
+  const syncRaw = raw.lastSyncDateTime?.trim();
+  const parsedSyncMs = syncRaw ? Date.parse(syncRaw) : NaN;
+  const lastCheckIn: string | null = Number.isFinite(parsedSyncMs)
+    ? new Date(parsedSyncMs).toISOString()
+    : null;
+  const daysSinceCheckIn: number | null =
+    lastCheckIn !== null
+      ? Math.max(0, Math.floor((Date.now() - parsedSyncMs) / (24 * 60 * 60 * 1000)))
+      : null;
+
   const meta = deriveWindowsMetadata(raw.osVersion);
-  const isStale = daysSinceCheckIn >= staleThresholdDays;
-  const complianceRaw = (raw.complianceState || '').toLowerCase();
+  const readiness = assessHardwareReadiness(raw, meta.majorBuild);
+  const isStale = daysSinceCheckIn !== null && daysSinceCheckIn >= staleThresholdDays;
+  const complianceRaw = (raw.complianceState || '').trim().toLowerCase();
 
-  const complianceStatus: ManagedWindowsDevice['complianceStatus'] = isStale
-    ? 'Non-compliant'
-    : complianceRaw === 'compliant'
-    ? 'Compliant'
-    : complianceRaw === 'ingraceperiod'
-    ? 'In grace period'
-    : 'Non-compliant';
+  let complianceStatus: ManagedWindowsDevice['complianceStatus'];
+  let updateStatus: ManagedWindowsDevice['updateStatus'];
+  let securityState: ManagedWindowsDevice['securityState'];
 
-  const updateStatus: ManagedWindowsDevice['updateStatus'] = isStale
-    ? 'Stale (>90d)'
-    : complianceStatus === 'Compliant'
-    ? 'Up to date'
-    : complianceStatus === 'In grace period'
-    ? 'Pending install'
-    : 'Failed';
-
-  const securityState: ManagedWindowsDevice['securityState'] = isStale
-    ? 'Not checked in 90+ days'
-    : complianceStatus === 'Compliant'
-    ? 'Current'
-    : complianceStatus === 'In grace period'
-    ? 'Exposed'
-    : 'Critical';
+  if (isStale) {
+    complianceStatus = 'Non-compliant';
+    updateStatus = 'Stale (>90d)';
+    securityState = 'Not checked in 90+ days';
+  } else if (complianceRaw === 'noncompliant' || complianceRaw === 'conflict' || complianceRaw === 'error') {
+    complianceStatus = 'Non-compliant';
+    updateStatus = 'Failed';
+    securityState = 'Critical';
+  } else if (complianceRaw === 'ingraceperiod') {
+    complianceStatus = 'In grace period';
+    updateStatus = 'Pending install';
+    securityState = meta.version === 'Unknown' ? 'Unknown build' : 'Exposed';
+  } else if (lastCheckIn === null || complianceRaw === 'unknown' || !complianceRaw) {
+    complianceStatus = 'Unknown';
+    updateStatus = 'Unknown';
+    securityState = 'Unknown build';
+  } else if (complianceRaw === 'compliant') {
+    if (meta.version === 'Unknown') {
+      complianceStatus = 'Unknown';
+      updateStatus = 'Unknown';
+      securityState = 'Unknown build';
+    } else {
+      complianceStatus = 'Compliant';
+      updateStatus = 'Up to date';
+      securityState = 'Current';
+    }
+  } else {
+    complianceStatus = 'Unknown';
+    updateStatus = 'Unknown';
+    securityState = 'Unknown build';
+  }
 
   const department = raw.department?.trim() || raw.deviceCategoryDisplayName?.trim() || 'Unassigned';
+  const bitLockerEncrypted: boolean | null =
+    raw.isEncrypted === true ? true : raw.isEncrypted === false ? false : null;
+  const bitLockerStatus: BitLockerStatus =
+    bitLockerEncrypted === true ? 'Encrypted' : bitLockerEncrypted === false ? 'Not Encrypted' : 'Unknown';
 
   return {
     id: raw.id,
@@ -260,18 +439,20 @@ export function normalizeGraphDevice(
     windowsEdition: meta.edition,
     windowsVersion: meta.version,
     osBuild: meta.osBuild,
-    targetVersion: groupMapping?.targetVersion || meta.version,
+    targetVersion: groupMapping?.targetVersion || (meta.version === 'Unknown' ? 'Unassigned' : meta.version),
     lastCheckIn,
     daysSinceCheckIn,
     updateStatus,
     complianceStatus,
     securityState,
     deploymentGroupId: groupMapping?.deploymentGroupId || '',
-    deploymentGroup: groupMapping?.deploymentGroup || 'Production',
+    deploymentGroup: groupMapping?.deploymentGroup || 'Unassigned',
     ringName: groupMapping?.ringName || 'Unassigned',
-    pendingUpdatesCount: updateStatus === 'Up to date' ? 0 : 1,
-    bitLockerEncrypted: raw.isEncrypted ?? true,
-    windows11Eligible: meta.win11Eligible,
+    pendingUpdatesCount: updateStatus === 'Up to date' || updateStatus === 'Unknown' ? 0 : 1,
+    bitLockerEncrypted,
+    bitLockerStatus,
+    windows11Eligible: readiness.windows11Eligible,
+    hardwareReadiness: readiness.hardwareReadiness,
     updateHistory: [],
   };
 }
@@ -523,7 +704,7 @@ export async function runGraphSync(
             expediteEnabled: Boolean(dep.settings?.expedite?.isExpedited),
             daysUntilForcedReboot: 2,
             assignedGroupId: audienceId,
-            deploymentGroup: matchedGrp?.tier || 'Production',
+            deploymentGroup: matchedGrp?.tier || 'Unassigned',
             status: 'Active',
             installedCount: 0,
             pendingCount: 0,
@@ -545,7 +726,7 @@ export async function runGraphSync(
             offerStartDate: dep.settings?.rollout?.startDateTime?.slice(0, 10) || new Date().toISOString().slice(0, 10),
             devicesPerOffer: dep.settings?.rollout?.devicesPerOffer,
             assignedGroupId: audienceId,
-            deploymentGroup: matchedGrp?.tier || 'Production',
+            deploymentGroup: matchedGrp?.tier || 'Unassigned',
             status: 'Active',
             succeededCount: 0,
             inProgressCount: 0,
@@ -572,7 +753,7 @@ export async function runGraphSync(
           approvalMethod: isAuto ? 'Automatic' : 'Manual Review',
           deferralDays: 7,
           assignedGroupId: 'unassigned',
-          deploymentGroup: 'Production',
+          deploymentGroup: 'Unassigned',
           approvedDriversCount: approvedCount,
           pendingReviewCount: 0,
           status: 'Active',

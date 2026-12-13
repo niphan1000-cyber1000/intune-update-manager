@@ -333,8 +333,8 @@ export async function ensureDatabaseSchema(options?: { required?: boolean; force
                department, windows_edition, windows_version, os_build, target_version, last_check_in,
                days_since_check_in, update_status, compliance_status, security_state, deployment_group_id,
                deployment_group, ring_name, pending_updates_count, last_error_code, last_error_message,
-               bitlocker_encrypted, windows11_eligible
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
+               bitlocker_encrypted, bitlocker_status, windows11_eligible, win11_eligibility_status, hardware_readiness_json
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27::jsonb)
              ON CONFLICT (id) DO NOTHING`,
             [
               dev.id,
@@ -348,19 +348,22 @@ export async function ensureDatabaseSchema(options?: { required?: boolean; force
               dev.windowsVersion,
               dev.osBuild,
               dev.targetVersion,
-              new Date(dev.lastCheckIn),
+              dev.lastCheckIn ? new Date(dev.lastCheckIn) : null,
               dev.daysSinceCheckIn,
               dev.updateStatus,
               dev.complianceStatus,
               dev.securityState,
-              dev.deploymentGroupId,
+              dev.deploymentGroupId || null,
               dev.deploymentGroup,
               dev.ringName,
               dev.pendingUpdatesCount,
               dev.lastErrorCode ?? null,
               dev.lastErrorMessage ?? null,
               dev.bitLockerEncrypted,
+              dev.bitLockerStatus,
               dev.windows11Eligible,
+              dev.hardwareReadiness.status,
+              JSON.stringify(dev.hardwareReadiness),
             ]
           );
 

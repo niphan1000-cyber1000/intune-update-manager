@@ -11,9 +11,10 @@ export type UpdateStatus =
   | 'Downloading'
   | 'Pending install'
   | 'Failed'
-  | 'Stale (>90d)';
+  | 'Stale (>90d)'
+  | 'Unknown';
 
-export type ComplianceStatus = 'Compliant' | 'Non-compliant' | 'In grace period';
+export type ComplianceStatus = 'Compliant' | 'Non-compliant' | 'In grace period' | 'Unknown';
 
 export type SecurityUpdateState =
   | 'Current'
@@ -22,7 +23,25 @@ export type SecurityUpdateState =
   | 'Unknown build'
   | 'Not checked in 90+ days';
 
-export type DeploymentGroupType = 'Pilot' | 'Production' | 'Critical Systems';
+export type DeploymentGroupType = 'Pilot' | 'Production' | 'Critical Systems' | 'Unassigned';
+
+export type BitLockerStatus = 'Encrypted' | 'Not Encrypted' | 'Unknown';
+
+export type Win11EligibilityStatus =
+  | 'Eligible'
+  | 'Not Eligible'
+  | 'Already Windows 11'
+  | 'Unknown';
+
+export interface HardwareReadinessAssessment {
+  status: Win11EligibilityStatus;
+  tpmStatus: 'TPM 2.0 Verified' | 'TPM Missing / Unsupported' | 'Unknown';
+  secureBootStatus: 'Enabled' | 'Disabled' | 'Unknown';
+  cpuCompatible: boolean | null;
+  ramGb: number | null;
+  storageFreeGb: number | null;
+  assessmentSource: string;
+}
 
 export type ApiPlane = 'Intune WUfB Ring API' | 'WUfB Deployment Service (Graph)';
 
@@ -44,12 +63,17 @@ export interface ManagedWindowsDevice {
   assignedUser: string;
   userPrincipalName: string;
   department: string;
-  windowsEdition: 'Windows 11 Enterprise' | 'Windows 11 Pro' | 'Windows 10 Enterprise' | 'Windows 10 Pro';
-  windowsVersion: '24H2' | '23H2' | '22H2' | '21H2';
+  windowsEdition:
+    | 'Windows 11 Enterprise'
+    | 'Windows 11 Pro'
+    | 'Windows 10 Enterprise'
+    | 'Windows 10 Pro'
+    | 'Unknown';
+  windowsVersion: '24H2' | '23H2' | '22H2' | '21H2' | 'Unknown';
   osBuild: string;
   targetVersion: string;
-  lastCheckIn: string;
-  daysSinceCheckIn: number;
+  lastCheckIn: string | null;
+  daysSinceCheckIn: number | null;
   updateStatus: UpdateStatus;
   complianceStatus: ComplianceStatus;
   securityState: SecurityUpdateState;
@@ -59,8 +83,10 @@ export interface ManagedWindowsDevice {
   pendingUpdatesCount: number;
   lastErrorCode?: string;
   lastErrorMessage?: string;
-  bitLockerEncrypted: boolean;
-  windows11Eligible: boolean;
+  bitLockerEncrypted: boolean | null;
+  bitLockerStatus: BitLockerStatus;
+  windows11Eligible: boolean | null;
+  hardwareReadiness: HardwareReadinessAssessment;
   updateHistory: DeviceUpdateHistoryItem[];
 }
 
