@@ -5,7 +5,7 @@ import { isSameEntraGroupTarget } from '../data/mockIntuneStore.ts';
 import { runDataRetentionMaintenance } from '../db/maintenance.ts';
 import { getMigrationStatus } from '../db/migrate.ts';
 import { verifyDatabaseHealth } from '../db/pool.ts';
-import { repository } from '../db/repository.ts';
+import { ConflictError, repository } from '../db/repository.ts';
 import {
   clearSessionCookie,
   createLeastPrivilegeDemoSession,
@@ -55,6 +55,13 @@ import { dispatchOperationalAlert } from '../services/alertDispatcher.ts';
 import { getGraphIntegrationStatus } from '../services/graphAdapter.ts';
 import { GraphApiError, graphClient } from '../services/graphClient.ts';
 import { executePolicyChangeOnGraph, UnsupportedGraphOperationError } from '../services/graphDeployer.ts';
+import {
+  persistDeployedChangeRequestLocally,
+  persistRolledBackChangeRequestLocally,
+  reconcileSingleChangeRequest,
+  reconcileStuckChangeRequests,
+  withDistributedLockLease,
+} from '../services/deploymentRecovery.ts';
 import { getSyncStatusSummary, runGraphSync } from '../services/syncWorker.ts';
 import { getTelemetrySnapshot } from '../services/telemetry.ts';
 import { buildXlsxBuffer } from '../services/xlsxBuilder.ts';
@@ -1407,73 +1414,104 @@ apiRouter.post(
   requireAuth,
   requireRole(['Global Update Administrator']),
   async (req: AuthenticatedRequest, res: Response) => {
-    const cr = await repository.getChangeRequest(String(req.params.id));
-    if (!cr) {
-      res.status(404).json({ error: 'Change request not found.' });
-      return;
-    }
-    if (cr.status !== 'Pending Approval') {
-      res.status(409).json({ error: `Change request is already ${cr.status}.` });
-      return;
-    }
-
+    const crId = String(req.params.id);
     const parsed = parseBody(approveChangeRequestSchema, req, res);
     if (!parsed) return;
 
-    const actorEmail = (req.sessionUser?.email ?? '').trim().toLowerCase();
-    const requesterEmail = (cr.requestedByEmail ?? '').trim().toLowerCase();
-    const sameEmail = Boolean(actorEmail && requesterEmail && actorEmail === requesterEmail);
-    const sameUserId = Boolean(cr.requestedById && req.sessionUser?.id && cr.requestedById === req.sessionUser.id);
+    const lease = await withDistributedLockLease(
+      `cr-mutation:${crId}`,
+      async () => {
+        const cr = await repository.getChangeRequest(crId);
+        if (!cr) {
+          return { status: 404 as const, body: { error: 'Change request not found.' } };
+        }
+        if (cr.status !== 'Pending Approval') {
+          return { status: 409 as const, body: { error: `Change request is already ${cr.status}.` } };
+        }
 
-    if (sameEmail || sameUserId) {
-      await appendAuditLog(req, {
-        action: 'Blocked Self-Approval (Separation of Duties)',
-        targetType: 'Update Ring',
-        targetName: cr.id,
-        result: 'Denied (RBAC)',
-        details: `Requester ${cr.requestedByEmail} cannot self-approve. Dual-control requires a distinct Global Update Administrator.`,
-      });
-      res.status(403).json({
-        error: 'Separation of Duties: A different Global Update Administrator must approve this change request.',
-        code: 'SEPARATION_OF_DUTIES',
+        const actorEmail = (req.sessionUser?.email ?? '').trim().toLowerCase();
+        const requesterEmail = (cr.requestedByEmail ?? '').trim().toLowerCase();
+        const sameEmail = Boolean(actorEmail && requesterEmail && actorEmail === requesterEmail);
+        const sameUserId = Boolean(cr.requestedById && req.sessionUser?.id && cr.requestedById === req.sessionUser.id);
+
+        if (sameEmail || sameUserId) {
+          await appendAuditLog(req, {
+            action: 'Blocked Self-Approval (Separation of Duties)',
+            targetType: 'Update Ring',
+            targetName: cr.id,
+            result: 'Denied (RBAC)',
+            details: `Requester ${cr.requestedByEmail} cannot self-approve. Dual-control requires a distinct Global Update Administrator.`,
+          });
+          return {
+            status: 403 as const,
+            body: {
+              error: 'Separation of Duties: A different Global Update Administrator must approve this change request.',
+              code: 'SEPARATION_OF_DUTIES',
+            },
+          };
+        }
+
+        const nextCr: PolicyChangeRequest = {
+          ...cr,
+          status: parsed.decision,
+          approvedById: req.sessionUser?.id,
+          approvedByEmail: req.sessionUser?.email,
+          approvedByName: req.sessionUser?.displayName,
+          approvedAt: new Date().toISOString(),
+          approvalNotes: parsed.notes,
+        };
+
+        try {
+          await repository.withAuditTransaction(async (tx) => {
+            await repository.updateChangeRequest(
+              nextCr,
+              {
+                approverEmail: nextCr.approvedByEmail || 'admin@tenant',
+                approverName: nextCr.approvedByName || 'Administrator',
+                decision: parsed.decision,
+                notes: parsed.notes,
+              },
+              tx,
+              { expectedStatuses: ['Pending Approval'] }
+            );
+            return {
+              result: nextCr,
+              audit: {
+                entry: buildAuditEntry(req, {
+                  action: `${parsed.decision} Policy Change Request`,
+                  targetType: 'Update Ring',
+                  targetName: `${nextCr.id}: ${nextCr.title}`,
+                  result: 'Success',
+                  details: parsed.notes || `Decision ${parsed.decision} recorded by ${nextCr.approvedByEmail}.`,
+                }),
+                correlationId: req.correlationId,
+              },
+            };
+          });
+        } catch (err) {
+          if (err instanceof ConflictError) {
+            return { status: 409 as const, body: { error: err.message, code: err.code } };
+          }
+          throw err;
+        }
+
+        return {
+          status: 200 as const,
+          body: { changeRequest: nextCr, meta: await buildMeta() },
+        };
+      },
+      { lockOwner: req.correlationId }
+    );
+
+    if (!lease.acquired) {
+      res.status(409).json({
+        error: 'A mutation is already in progress for this change request.',
+        code: 'CHANGE_REQUEST_IN_FLIGHT',
       });
       return;
     }
 
-    cr.status = parsed.decision;
-    cr.approvedById = req.sessionUser?.id;
-    cr.approvedByEmail = req.sessionUser?.email;
-    cr.approvedByName = req.sessionUser?.displayName;
-    cr.approvedAt = new Date().toISOString();
-    cr.approvalNotes = parsed.notes;
-
-    await repository.withAuditTransaction(async (tx) => {
-      await repository.updateChangeRequest(
-        cr,
-        {
-          approverEmail: cr.approvedByEmail || 'admin@tenant',
-          approverName: cr.approvedByName || 'Administrator',
-          decision: parsed.decision,
-          notes: parsed.notes,
-        },
-        tx
-      );
-      return {
-        result: cr,
-        audit: {
-          entry: buildAuditEntry(req, {
-            action: `${parsed.decision} Policy Change Request`,
-            targetType: 'Update Ring',
-            targetName: `${cr.id}: ${cr.title}`,
-            result: 'Success',
-            details: parsed.notes || `Decision ${parsed.decision} recorded by ${cr.approvedByEmail}.`,
-          }),
-          correlationId: req.correlationId,
-        },
-      };
-    });
-
-    res.json({ changeRequest: cr, meta: await buildMeta() });
+    res.status(lease.result.status).json(lease.result.body);
   }
 );
 
@@ -1561,10 +1599,98 @@ apiRouter.post(
       recordAuthSuccess(bgLockoutKey);
     }
 
-    const lockName = `cr-mutation:${crId}`;
-    const lockOwner = req.correlationId || crypto.randomBytes(6).toString('hex');
-    const acquired = await repository.acquireDistributedLock(lockName, lockOwner, 60);
-    if (!acquired) {
+    const lease = await withDistributedLockLease(
+      `cr-mutation:${crId}`,
+      async () => {
+        const cr = await repository.getChangeRequest(crId);
+        if (!cr) {
+          return { status: 404 as const, body: { error: 'Change request not found.' } };
+        }
+        if (cr.status !== 'Pending Approval') {
+          return { status: 409 as const, body: { error: `Change request is already ${cr.status}.` } };
+        }
+
+        const actorEmail = req.sessionUser?.email ?? 'admin@tenant';
+        const actorName = req.sessionUser?.displayName ?? 'Global Update Administrator';
+        const nowIso = new Date().toISOString();
+
+        const nextCr: PolicyChangeRequest = {
+          ...cr,
+          status: 'Approved',
+          approvedById: req.sessionUser?.id,
+          approvedByEmail: actorEmail,
+          approvedByName: actorName,
+          approvedAt: nowIso,
+          approvalNotes: `[BREAK-GLASS ${parsed.incidentTicket}] ${parsed.justification}`,
+          breakGlassUsed: true,
+          breakGlassTicket: parsed.incidentTicket,
+        };
+
+        const breakGlassEvent: BreakGlassEvent = {
+          id: `bg-${crypto.randomBytes(4).toString('hex')}`,
+          changeRequestId: nextCr.id,
+          actorId: req.sessionUser?.id ?? 'unknown',
+          actorEmail,
+          actorRole: req.sessionUser?.role ?? 'Global Update Administrator',
+          incidentTicket: parsed.incidentTicket,
+          justification: parsed.justification,
+          sourceIp: getTrustedClientIp(req),
+          createdAt: nowIso,
+        };
+
+        try {
+          await repository.withAuditTransaction(async (tx) => {
+            await repository.recordBreakGlassEvent(breakGlassEvent, tx);
+            await repository.updateChangeRequest(
+              nextCr,
+              {
+                approverEmail: actorEmail,
+                approverName: actorName,
+                decision: 'Approved',
+                notes: nextCr.approvalNotes,
+              },
+              tx,
+              { expectedStatuses: ['Pending Approval'] }
+            );
+            return {
+              result: nextCr,
+              audit: {
+                entry: buildAuditEntry(req, {
+                  action: 'Break-Glass Emergency Approval',
+                  targetType: 'Update Ring',
+                  targetName: `${nextCr.id}: ${nextCr.title}`,
+                  result: 'Success',
+                  details: `Ticket ${parsed.incidentTicket}: ${parsed.justification}`,
+                }),
+                correlationId: req.correlationId,
+              },
+            };
+          });
+        } catch (err) {
+          if (err instanceof ConflictError) {
+            return { status: 409 as const, body: { error: err.message, code: err.code } };
+          }
+          throw err;
+        }
+
+        await dispatchOperationalAlert({
+          alertId: breakGlassEvent.id,
+          severity: 'Critical',
+          category: 'Break-Glass Governance Override',
+          title: `Break-Glass emergency approval executed (${parsed.incidentTicket})`,
+          message: `${actorEmail} bypassed dual-control approval on ${nextCr.id} (${nextCr.targetPolicyName}): ${parsed.justification}`,
+          actorEmail,
+        });
+
+        return {
+          status: 200 as const,
+          body: { changeRequest: nextCr, breakGlassEvent, meta: await buildMeta() },
+        };
+      },
+      { lockOwner: req.correlationId }
+    );
+
+    if (!lease.acquired) {
       res.status(409).json({
         error: 'A mutation is already in progress for this change request.',
         code: 'CHANGE_REQUEST_IN_FLIGHT',
@@ -1572,82 +1698,7 @@ apiRouter.post(
       return;
     }
 
-    try {
-      const cr = await repository.getChangeRequest(crId);
-      if (!cr) {
-        res.status(404).json({ error: 'Change request not found.' });
-        return;
-      }
-      if (cr.status !== 'Pending Approval') {
-        res.status(409).json({ error: `Change request is already ${cr.status}.` });
-        return;
-      }
-
-      const actorEmail = req.sessionUser?.email ?? 'admin@tenant';
-      const actorName = req.sessionUser?.displayName ?? 'Global Update Administrator';
-      const nowIso = new Date().toISOString();
-
-      cr.status = 'Approved';
-      cr.approvedById = req.sessionUser?.id;
-      cr.approvedByEmail = actorEmail;
-      cr.approvedByName = actorName;
-      cr.approvedAt = nowIso;
-      cr.approvalNotes = `[BREAK-GLASS ${parsed.incidentTicket}] ${parsed.justification}`;
-      cr.breakGlassUsed = true;
-      cr.breakGlassTicket = parsed.incidentTicket;
-
-      const breakGlassEvent: BreakGlassEvent = {
-        id: `bg-${crypto.randomBytes(4).toString('hex')}`,
-        changeRequestId: cr.id,
-        actorId: req.sessionUser?.id ?? 'unknown',
-        actorEmail,
-        actorRole: req.sessionUser?.role ?? 'Global Update Administrator',
-        incidentTicket: parsed.incidentTicket,
-        justification: parsed.justification,
-        sourceIp: getTrustedClientIp(req),
-        createdAt: nowIso,
-      };
-
-      await repository.withAuditTransaction(async (tx) => {
-        await repository.recordBreakGlassEvent(breakGlassEvent, tx);
-        await repository.updateChangeRequest(
-          cr,
-          {
-            approverEmail: actorEmail,
-            approverName: actorName,
-            decision: 'Approved',
-            notes: cr.approvalNotes,
-          },
-          tx
-        );
-        return {
-          result: cr,
-          audit: {
-            entry: buildAuditEntry(req, {
-              action: 'Break-Glass Emergency Approval',
-              targetType: 'Update Ring',
-              targetName: `${cr.id}: ${cr.title}`,
-              result: 'Success',
-              details: `Ticket ${parsed.incidentTicket}: ${parsed.justification}`,
-            }),
-            correlationId: req.correlationId,
-          },
-        };
-      });
-
-      await dispatchOperationalAlert({
-        alertId: breakGlassEvent.id,
-        severity: 'Critical',
-        category: 'Break-Glass Governance Override',
-        title: `Break-Glass emergency approval executed (${parsed.incidentTicket})`,
-        message: `${actorEmail} bypassed dual-control approval on ${cr.id} (${cr.targetPolicyName}): ${parsed.justification}`,
-        actorEmail,
-      });
-
-      res.json({ changeRequest: cr, breakGlassEvent, meta: await buildMeta() });
-    } finally {
-      await repository.releaseDistributedLock(lockName, lockOwner);
-    }
+    res.status(lease.result.status).json(lease.result.body);
   }
 );
 
@@ -1690,21 +1741,262 @@ apiRouter.post(
 
     const existingByKey = await repository.findChangeRequestByIdempotency(idempotencyKey);
     if (existingByKey) {
-      if (existingByKey.id === crId && existingByKey.idempotencyKey === idempotencyKey) {
+      if (
+        existingByKey.id === crId &&
+        existingByKey.idempotencyKey === idempotencyKey &&
+        existingByKey.status === 'Deployed'
+      ) {
         res.json({ changeRequest: existingByKey, idempotentReplay: true, meta: await buildMeta() });
         return;
       }
-      res.status(409).json({
-        error: 'Idempotency-Key has already been used for a different change request or operation.',
-        code: 'IDEMPOTENCY_KEY_CONFLICT',
-      });
-      return;
+      if (existingByKey.id !== crId) {
+        res.status(409).json({
+          error: 'Idempotency-Key has already been used for a different change request or operation.',
+          code: 'IDEMPOTENCY_KEY_CONFLICT',
+        });
+        return;
+      }
     }
 
-    const lockName = `cr-mutation:${crId}`;
-    const lockOwner = req.correlationId || crypto.randomBytes(6).toString('hex');
-    const lockAcquired = await repository.acquireDistributedLock(lockName, lockOwner, 60);
-    if (!lockAcquired) {
+    const lease = await withDistributedLockLease(
+      `cr-mutation:${crId}`,
+      async () => {
+        const cr = await repository.getChangeRequest(crId);
+        if (!cr) {
+          return { status: 404 as const, body: { error: 'Change request not found.' } };
+        }
+
+        const actorEmail = req.sessionUser?.email ?? 'operator@tenant';
+        const actorContext = {
+          email: actorEmail,
+          displayName: req.sessionUser?.displayName ?? 'Operator',
+          role: req.sessionUser?.role ?? ('Intune Policy Operator' as AdminRole),
+          sourceIp: getTrustedClientIp(req),
+        };
+
+        // Recovery path: CR was already applied on Graph in a previous attempt whose DB commit failed
+        if (cr.status === 'Graph Applied') {
+          const persisted = await persistDeployedChangeRequestLocally({
+            cr,
+            deployResult: {
+              executedOnGraph: true,
+              verifiedOnGraph: true,
+              outcome: 'Succeeded',
+              graphPolicyId: cr.graphPolicyId || cr.targetPolicyId,
+              details: `Completed pending Graph Applied policy (${cr.graphPolicyId || cr.targetPolicyId || cr.id}) without re-executing Graph mutation.`,
+            },
+            actor: actorContext,
+            idempotencyKey,
+            requestHash: reqHash,
+            correlationId: req.correlationId,
+            recoveryNotes: 'Completed Graph Applied checkpoint during deploy retry without re-executing Graph.',
+          });
+          return {
+            status: 200 as const,
+            body: {
+              changeRequest: persisted.changeRequest,
+              conflicts: persisted.conflicts,
+              recoveredFromSplitState: true,
+              meta: await buildMeta(),
+            },
+          };
+        }
+
+        if (cr.status === 'Deploying') {
+          return {
+            status: 409 as const,
+            body: {
+              error: 'Deployment is currently active or requires state reconciliation before retrying.',
+              code: 'CHANGE_REQUEST_IN_FLIGHT',
+              changeRequest: cr,
+            },
+          };
+        }
+
+        if (cr.status !== 'Approved' && cr.status !== 'Deployment Failed') {
+          return {
+            status: 409 as const,
+            body: { error: 'Change request must be Approved before deployment.' },
+          };
+        }
+
+        const requiredScope =
+          cr.impact.apiPlane === 'WUfB Deployment Service (Graph)'
+            ? 'WindowsUpdates.ReadWrite.All'
+            : 'DeviceManagementConfiguration.ReadWrite.All';
+        if (!req.sessionUser?.scopes?.includes(requiredScope)) {
+          return {
+            status: 403 as const,
+            body: {
+              error: `Insufficient Graph permission scope for ${cr.impact.apiPlane}. Required scope: ${requiredScope}.`,
+              code: 'INSUFFICIENT_SCOPE',
+            },
+          };
+        }
+
+        const settings = await repository.getSystemSettings();
+        if (settings.readOnlyDemoMode) {
+          await appendAuditLog(req, {
+            action: 'Deploy Approved Change Request',
+            targetType: 'Update Ring',
+            targetName: cr.title,
+            result: 'Blocked (Read-Only)',
+            details: 'Write blocked because Global Read-Only Demonstration Mode is enabled.',
+          });
+          return {
+            status: 403 as const,
+            body: {
+              error:
+                'Read-Only Demonstration Mode is active. Disable Read-Only Mode in Administration -> Settings (requires Global Update Administrator role) to test sandbox policy changes.',
+              code: 'READ_ONLY_MODE_ACTIVE',
+            },
+          };
+        }
+        if (settings.requireChangeConfirmation && req.body?.confirmed !== true) {
+          return {
+            status: 400 as const,
+            body: {
+              error: 'Explicit administrative confirmation is required before applying policy modifications.',
+              code: 'CONFIRMATION_REQUIRED',
+            },
+          };
+        }
+
+        const updateRings = await repository.listUpdateRings();
+        const targetRing = cr.targetPolicyId ? updateRings.find((r) => r.id === cr.targetPolicyId) : undefined;
+
+        // Phase 1: Durable DB transition to 'Deploying' BEFORE external Graph API mutation
+        const deployingCr: PolicyChangeRequest = {
+          ...cr,
+          status: 'Deploying',
+          deploymentAttempts: (cr.deploymentAttempts ?? 0) + 1,
+          deploymentStartedAt: new Date().toISOString(),
+          deployedByEmail: actorEmail,
+          lastDeploymentError: undefined,
+          idempotencyKey,
+        };
+        try {
+          await repository.updateChangeRequest(deployingCr, undefined, null, {
+            expectedStatuses: ['Approved', 'Deployment Failed'],
+          });
+        } catch (err) {
+          if (err instanceof ConflictError) {
+            return { status: 409 as const, body: { error: err.message, code: err.code } };
+          }
+          throw err;
+        }
+
+        // Phase 2: External Microsoft Graph policy mutation + verification
+        let deployResult;
+        try {
+          deployResult = await executePolicyChangeOnGraph(deployingCr, actorEmail, targetRing, false);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Microsoft Graph policy deployment failed.';
+          const failedCr: PolicyChangeRequest = {
+            ...deployingCr,
+            status: 'Deployment Failed',
+            lastDeploymentError: msg,
+          };
+          await repository
+            .updateChangeRequest(failedCr, undefined, null, { expectedStatuses: ['Deploying'] })
+            .catch(() => undefined);
+          await appendAuditLog(req, {
+            action: 'Failed Policy Change Deployment',
+            targetType: 'Update Ring',
+            targetName: `${cr.id}: ${cr.targetPolicyName}`,
+            result: 'Denied (RBAC)',
+            details: msg,
+          }).catch(() => undefined);
+          await dispatchOperationalAlert({
+            alertId: cr.id,
+            severity: 'Critical',
+            category: 'Policy Deployment Failure',
+            title: `Policy deployment failed: ${cr.targetPolicyName}`,
+            message: msg,
+            actorEmail,
+          }).catch(() => undefined);
+
+          if (err instanceof UnsupportedGraphOperationError) {
+            return { status: 501 as const, body: { error: msg, code: err.code, changeRequest: failedCr } };
+          }
+          const statusCode = err instanceof GraphApiError && err.status >= 400 ? err.status : 502;
+          return { status: statusCode, body: { error: msg, code: 'GRAPH_DEPLOY_FAILED', changeRequest: failedCr } };
+        }
+
+        // Phase 3: Durable local transaction with 'Graph Applied' checkpoint on DB commit failure
+        const graphAppliedCr: PolicyChangeRequest = {
+          ...deployingCr,
+          graphPolicyId: deployResult.graphPolicyId || deployingCr.graphPolicyId || deployingCr.targetPolicyId,
+          graphAppliedAt: new Date().toISOString(),
+        };
+
+        try {
+          const persisted = await persistDeployedChangeRequestLocally({
+            cr: graphAppliedCr,
+            deployResult,
+            actor: actorContext,
+            idempotencyKey,
+            requestHash: reqHash,
+            correlationId: req.correlationId,
+          });
+
+          await dispatchOperationalAlert({
+            alertId: persisted.changeRequest.id,
+            severity: 'Info',
+            category: 'Policy Deployment',
+            title: `Deployed approved change: ${persisted.changeRequest.targetPolicyName}`,
+            message: `Applied ${persisted.changeRequest.changeType} to ${persisted.changeRequest.impact.affectedDevicesCount} devices (${persisted.changeRequest.impact.targetGroup}).`,
+            actorEmail,
+          });
+
+          return {
+            status: 200 as const,
+            body: {
+              changeRequest: persisted.changeRequest,
+              conflicts: persisted.conflicts,
+              meta: await buildMeta(),
+            },
+          };
+        } catch (dbErr) {
+          const dbErrMsg =
+            dbErr instanceof Error ? dbErr.message : 'PostgreSQL transaction failed after Graph deployment.';
+          const splitStateCr: PolicyChangeRequest = {
+            ...graphAppliedCr,
+            status: 'Graph Applied',
+            lastDeploymentError: dbErrMsg,
+            recoveryNotes:
+              'Microsoft Graph deployment succeeded, but local database commit failed. Reconcile to complete local DB state without re-executing Graph.',
+          };
+          await repository
+            .updateChangeRequest(splitStateCr, undefined, null, { expectedStatuses: ['Deploying'] })
+            .catch(() => undefined);
+          await repository
+            .recordSystemEvent(
+              'error',
+              'graph-db-split-state',
+              `Graph deployment succeeded for ${cr.id} (${graphAppliedCr.graphPolicyId || cr.targetPolicyId || 'unknown'}) but local PostgreSQL commit failed: ${dbErrMsg}`,
+              {
+                changeRequestId: cr.id,
+                graphPolicyId: graphAppliedCr.graphPolicyId,
+                error: dbErrMsg,
+              }
+            )
+            .catch(() => undefined);
+          return {
+            status: 503 as const,
+            body: {
+              error:
+                'Microsoft Graph update succeeded, but local PostgreSQL commit failed. Run change-request reconciliation to recover local state safely.',
+              code: 'DEPLOYMENT_DB_COMMIT_FAILED_RECOVERY_REQUIRED',
+              changeRequest: splitStateCr,
+            },
+          };
+        }
+      },
+      { lockOwner: req.correlationId }
+    );
+
+    if (!lease.acquired) {
       res.status(409).json({
         error: 'Deployment or rollback is already in progress for this change request.',
         code: 'CHANGE_REQUEST_IN_FLIGHT',
@@ -1712,253 +2004,7 @@ apiRouter.post(
       return;
     }
 
-    try {
-      const cr = await repository.getChangeRequest(crId);
-      if (!cr) {
-        res.status(404).json({ error: 'Change request not found.' });
-        return;
-      }
-      if (cr.status !== 'Approved') {
-        res.status(409).json({ error: 'Change request must be Approved before deployment.' });
-        return;
-      }
-
-      const requiredScope =
-        cr.impact.apiPlane === 'WUfB Deployment Service (Graph)'
-          ? 'WindowsUpdates.ReadWrite.All'
-          : 'DeviceManagementConfiguration.ReadWrite.All';
-      if (!req.sessionUser?.scopes?.includes(requiredScope)) {
-        res.status(403).json({
-          error: `Insufficient Graph permission scope for ${cr.impact.apiPlane}. Required scope: ${requiredScope}.`,
-          code: 'INSUFFICIENT_SCOPE',
-        });
-        return;
-      }
-
-      if (
-        !(await enforceWriteSafeguards(req, res, 'Update Ring', cr.title, 'Deploy Approved Change Request', {
-          allowInLiveGraphGovernance: true,
-        }))
-      ) {
-        return;
-      }
-
-      const actorEmail = req.sessionUser?.email ?? 'operator@tenant';
-      const updateRings = await repository.listUpdateRings();
-      const targetRing = cr.targetPolicyId ? updateRings.find((r) => r.id === cr.targetPolicyId) : undefined;
-
-      let deployResult;
-      try {
-        deployResult = await executePolicyChangeOnGraph(cr, actorEmail, targetRing, false);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Microsoft Graph policy deployment failed.';
-        await appendAuditLog(req, {
-          action: 'Failed Policy Change Deployment',
-          targetType: 'Update Ring',
-          targetName: `${cr.id}: ${cr.targetPolicyName}`,
-          result: 'Denied (RBAC)',
-          details: msg,
-        });
-        await dispatchOperationalAlert({
-          alertId: cr.id,
-          severity: 'Critical',
-          category: 'Policy Deployment Failure',
-          title: `Policy deployment failed: ${cr.targetPolicyName}`,
-          message: msg,
-          actorEmail,
-        });
-        if (err instanceof UnsupportedGraphOperationError) {
-          res.status(501).json({ error: msg, code: err.code });
-          return;
-        }
-        const statusCode = err instanceof GraphApiError && err.status >= 400 ? err.status : 502;
-        res.status(statusCode).json({ error: msg, code: 'GRAPH_DEPLOY_FAILED' });
-        return;
-      }
-
-      const responseConflicts = await repository.withAuditTransaction(async (tx) => {
-        if (cr.changeType === 'Modify Update Ring' && targetRing) {
-          cr.previousSnapshot = { ...targetRing };
-          if (typeof cr.payload.featureUpdateDeferralDays === 'number') {
-            targetRing.featureUpdateDeferralDays = cr.payload.featureUpdateDeferralDays;
-          }
-          if (typeof cr.payload.qualityUpdateDeferralDays === 'number') {
-            targetRing.qualityUpdateDeferralDays = cr.payload.qualityUpdateDeferralDays;
-          }
-          if (cr.payload.status === 'Active' || cr.payload.status === 'Paused') {
-            targetRing.status = cr.payload.status;
-          }
-          targetRing.lastModified = new Date().toISOString();
-          targetRing.modifiedBy = actorEmail;
-
-          await repository.saveUpdateRing(targetRing, tx);
-          await repository.addPolicyVersion(
-            {
-              policyId: targetRing.id,
-              policyName: targetRing.name,
-              snapshot: { ...targetRing },
-              changedBy: targetRing.modifiedBy,
-              changeRequestId: cr.id,
-            },
-            tx
-          );
-        } else if (cr.changeType === 'Create Update Ring') {
-          const groups = await repository.listDeploymentGroups();
-          const grp = groups.find((g) => g.tier === cr.impact.targetGroup);
-          const createdRing: UpdateRingPolicy = {
-            id: deployResult.graphPolicyId || `ring-${crypto.randomBytes(4).toString('hex')}`,
-            name: cr.targetPolicyName,
-            description: String(cr.payload.description || 'Enterprise Windows Update ring'),
-            apiPlane: 'Intune WUfB Ring API',
-            deploymentGroup: cr.impact.targetGroup,
-            assignedGroupId:
-              typeof cr.payload.assignedGroupId === 'string' && cr.payload.assignedGroupId
-                ? cr.payload.assignedGroupId
-                : grp?.entraGroupId || 'aad-grp-002-production',
-            qualityUpdateDeferralDays: Number(cr.payload.qualityUpdateDeferralDays ?? 5),
-            featureUpdateDeferralDays: Number(cr.payload.featureUpdateDeferralDays ?? 0),
-            deadlineForQualityUpdatesDays: Number(cr.payload.deadlineForQualityUpdatesDays ?? 5),
-            deadlineForFeatureUpdatesDays: Number(cr.payload.deadlineForFeatureUpdatesDays ?? 14),
-            gracePeriodDays: Number(cr.payload.gracePeriodDays ?? 2),
-            autoRestartBehavior:
-              (cr.payload.autoRestartBehavior as UpdateRingPolicy['autoRestartBehavior']) ||
-              'Auto install and restart at maintenance time',
-            activeHoursStart: String(cr.payload.activeHoursStart || '08:00'),
-            activeHoursEnd: String(cr.payload.activeHoursEnd || '18:00'),
-            allowWindows11Upgrade: cr.payload.allowWindows11Upgrade !== false,
-            status: 'Active',
-            assignedDevices: grp?.deviceCount ?? 0,
-            complianceRate: grp?.compliancePercent ?? 100,
-            lastModified: new Date().toISOString(),
-            modifiedBy: actorEmail,
-          };
-          await repository.saveUpdateRing(createdRing, tx);
-          await repository.addPolicyVersion(
-            {
-              policyId: createdRing.id,
-              policyName: createdRing.name,
-              snapshot: { ...createdRing },
-              changedBy: actorEmail,
-              changeRequestId: cr.id,
-            },
-            tx
-          );
-        } else if (cr.changeType === 'Create Feature Policy') {
-          const groups = await repository.listDeploymentGroups();
-          const grp = groups.find((g) => g.tier === cr.impact.targetGroup);
-          await repository.saveFeaturePolicy(
-            {
-              id: deployResult.graphPolicyId || `feat-${crypto.randomBytes(4).toString('hex')}`,
-              name: cr.targetPolicyName,
-              description: String(cr.payload.description || ''),
-              apiPlane: 'WUfB Deployment Service (Graph)',
-              targetVersion: String(cr.payload.targetVersion || 'Windows 11, version 24H2'),
-              rolloutMode: (cr.payload.rolloutMode as FeatureUpdatePolicy['rolloutMode']) || 'Gradual Rollout',
-              offerStartDate: String(cr.payload.offerStartDate || new Date().toISOString().slice(0, 10)),
-              assignedGroupId: grp?.entraGroupId || 'aad-grp-002-production',
-              deploymentGroup: cr.impact.targetGroup,
-              status: 'Active',
-              succeededCount: 0,
-              inProgressCount: grp?.deviceCount ?? 0,
-              failedCount: 0,
-              lastModified: new Date().toISOString(),
-            },
-            tx
-          );
-        } else if (cr.changeType === 'Create Quality Policy') {
-          const groups = await repository.listDeploymentGroups();
-          const grp = groups.find((g) => g.tier === cr.impact.targetGroup);
-          await repository.saveQualityPolicy(
-            {
-              id: deployResult.graphPolicyId || `qual-${crypto.randomBytes(4).toString('hex')}`,
-              name: cr.targetPolicyName,
-              description: String(cr.payload.description || ''),
-              apiPlane: cr.payload.expediteEnabled ? 'WUfB Deployment Service (Graph)' : 'Intune WUfB Ring API',
-              releaseId: String(cr.payload.releaseId || '2026.12 B'),
-              kbArticle: String(cr.payload.kbArticle || 'KB5053598'),
-              expediteEnabled: Boolean(cr.payload.expediteEnabled),
-              daysUntilForcedReboot: Number(cr.payload.daysUntilForcedReboot ?? 2),
-              assignedGroupId: grp?.entraGroupId || 'aad-grp-001-pilot',
-              deploymentGroup: cr.impact.targetGroup,
-              status: 'Active',
-              installedCount: 0,
-              pendingCount: grp?.deviceCount ?? 0,
-              failedCount: 0,
-              lastModified: new Date().toISOString(),
-            },
-            tx
-          );
-        } else if (cr.changeType === 'Reassign Deployment Group') {
-          const deviceId = String(cr.payload.deviceId || '');
-          const targetGroupId = String(cr.payload.targetGroupId || '');
-          if (deviceId && targetGroupId) {
-            await repository.reassignDeviceGroup(deviceId, targetGroupId, tx);
-          }
-        }
-
-        cr.status = 'Deployed';
-        cr.deployedByEmail = actorEmail;
-        cr.deployedAt = new Date().toISOString();
-        cr.idempotencyKey = idempotencyKey;
-
-        await repository.updateChangeRequest(cr, undefined, tx);
-        await repository.recordPolicyDeployment(
-          {
-            changeRequestId: cr.id,
-            policyId: deployResult.graphPolicyId || cr.targetPolicyId || cr.id,
-            apiPlane: cr.impact.apiPlane,
-            outcome: deployResult.outcome,
-            details: deployResult.details,
-            executedBy: actorEmail,
-          },
-          tx
-        );
-
-        const conflictsAfter = await repository.detectPolicyConflicts();
-        await repository.saveIdempotencyRecord(
-          {
-            idempotencyKey,
-            operation: 'deploy-cr',
-            resourceId: cr.id,
-            actorEmail,
-            requestHash: reqHash,
-            responseStatus: 200,
-            responseBody: { changeRequest: cr, conflicts: conflictsAfter },
-          },
-          tx
-        );
-
-        return {
-          result: conflictsAfter,
-          audit: {
-            entry: buildAuditEntry(req, {
-              action: 'Deployed Approved Policy Change',
-              targetType: 'Update Ring',
-              targetName: `${cr.id}: ${cr.targetPolicyName}`,
-              result: 'Success',
-              details: `Applied approved configuration to ${cr.impact.affectedDevicesCount} endpoints (${cr.impact.targetGroup}).`,
-            }),
-            correlationId: req.correlationId,
-          },
-        };
-      });
-      await dispatchOperationalAlert({
-        alertId: cr.id,
-        severity: 'Info',
-        category: 'Policy Deployment',
-        title: `Deployed approved change: ${cr.targetPolicyName}`,
-        message: `Applied ${cr.changeType} to ${cr.impact.affectedDevicesCount} devices (${cr.impact.targetGroup}).`,
-        actorEmail,
-      });
-
-      res.json({
-        changeRequest: cr,
-        conflicts: responseConflicts,
-        meta: await buildMeta(),
-      });
-    } finally {
-      await repository.releaseDistributedLock(lockName, lockOwner);
-    }
+    res.status(lease.result.status).json(lease.result.body);
   }
 );
 
@@ -2001,21 +2047,181 @@ apiRouter.post(
 
     const existingByKey = await repository.findChangeRequestByIdempotency(idempotencyKey);
     if (existingByKey) {
-      if (existingByKey.id === crId && existingByKey.rollbackIdempotencyKey === idempotencyKey) {
+      if (
+        existingByKey.id === crId &&
+        existingByKey.rollbackIdempotencyKey === idempotencyKey &&
+        existingByKey.status === 'Rolled Back'
+      ) {
         res.json({ changeRequest: existingByKey, idempotentReplay: true, meta: await buildMeta() });
         return;
       }
-      res.status(409).json({
-        error: 'Idempotency-Key has already been used for a different change request or operation.',
-        code: 'IDEMPOTENCY_KEY_CONFLICT',
-      });
-      return;
+      if (existingByKey.id !== crId) {
+        res.status(409).json({
+          error: 'Idempotency-Key has already been used for a different change request or operation.',
+          code: 'IDEMPOTENCY_KEY_CONFLICT',
+        });
+        return;
+      }
     }
 
-    const lockName = `cr-mutation:${crId}`;
-    const lockOwner = req.correlationId || crypto.randomBytes(6).toString('hex');
-    const lockAcquired = await repository.acquireDistributedLock(lockName, lockOwner, 60);
-    if (!lockAcquired) {
+    const lease = await withDistributedLockLease(
+      `cr-mutation:${crId}`,
+      async () => {
+        const cr = await repository.getChangeRequest(crId);
+        if (!cr) {
+          return { status: 404 as const, body: { error: 'Change request not found.' } };
+        }
+
+        const actorEmail = req.sessionUser?.email ?? 'admin@tenant';
+        const actorContext = {
+          email: actorEmail,
+          displayName: req.sessionUser?.displayName ?? 'Global Update Administrator',
+          role: req.sessionUser?.role ?? ('Global Update Administrator' as AdminRole),
+          sourceIp: getTrustedClientIp(req),
+        };
+
+        if (cr.status === 'Rollback Applied') {
+          const persisted = await persistRolledBackChangeRequestLocally({
+            cr,
+            actor: actorContext,
+            rollbackIdempotencyKey: idempotencyKey,
+            requestHash: reqHash,
+            correlationId: req.correlationId,
+            recoveryNotes: 'Completed Rollback Applied checkpoint during rollback retry without re-running Graph.',
+          });
+          return {
+            status: 200 as const,
+            body: {
+              changeRequest: persisted.changeRequest,
+              conflicts: persisted.conflicts,
+              recoveredFromSplitState: true,
+              meta: await buildMeta(),
+            },
+          };
+        }
+
+        if (cr.status !== 'Deployed' && cr.status !== 'Rollback Failed') {
+          return { status: 409 as const, body: { error: 'Only Deployed change requests can be rolled back.' } };
+        }
+
+        const settings = await repository.getSystemSettings();
+        if (settings.readOnlyDemoMode) {
+          await appendAuditLog(req, {
+            action: 'Rollback Policy Configuration',
+            targetType: 'Update Ring',
+            targetName: cr.title,
+            result: 'Blocked (Read-Only)',
+            details: 'Write blocked because Global Read-Only Demonstration Mode is enabled.',
+          });
+          return {
+            status: 403 as const,
+            body: {
+              error:
+                'Read-Only Demonstration Mode is active. Disable Read-Only Mode in Administration -> Settings (requires Global Update Administrator role) to test sandbox policy changes.',
+              code: 'READ_ONLY_MODE_ACTIVE',
+            },
+          };
+        }
+        if (settings.requireChangeConfirmation && req.body?.confirmed !== true) {
+          return {
+            status: 400 as const,
+            body: {
+              error: 'Explicit administrative confirmation is required before applying policy modifications.',
+              code: 'CONFIRMATION_REQUIRED',
+            },
+          };
+        }
+
+        const updateRings = await repository.listUpdateRings();
+        const targetRing = cr.targetPolicyId ? updateRings.find((r) => r.id === cr.targetPolicyId) : undefined;
+
+        const rollingBackCr: PolicyChangeRequest = {
+          ...cr,
+          status: 'Rolling Back',
+          rollbackIdempotencyKey: idempotencyKey,
+          lastDeploymentError: undefined,
+        };
+        try {
+          await repository.updateChangeRequest(rollingBackCr, undefined, null, {
+            expectedStatuses: ['Deployed', 'Rollback Failed'],
+          });
+        } catch (err) {
+          if (err instanceof ConflictError) {
+            return { status: 409 as const, body: { error: err.message, code: err.code } };
+          }
+          throw err;
+        }
+
+        try {
+          await executePolicyChangeOnGraph(rollingBackCr, actorEmail, targetRing, true);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Microsoft Graph policy rollback failed.';
+          const failedCr: PolicyChangeRequest = {
+            ...rollingBackCr,
+            status: 'Rollback Failed',
+            lastDeploymentError: msg,
+          };
+          await repository
+            .updateChangeRequest(failedCr, undefined, null, { expectedStatuses: ['Rolling Back'] })
+            .catch(() => undefined);
+          if (err instanceof UnsupportedGraphOperationError) {
+            return { status: 501 as const, body: { error: msg, code: err.code, changeRequest: failedCr } };
+          }
+          const statusCode = err instanceof GraphApiError && err.status >= 400 ? err.status : 502;
+          return { status: statusCode, body: { error: msg, code: 'GRAPH_ROLLBACK_FAILED', changeRequest: failedCr } };
+        }
+
+        try {
+          const persisted = await persistRolledBackChangeRequestLocally({
+            cr: rollingBackCr,
+            actor: actorContext,
+            rollbackIdempotencyKey: idempotencyKey,
+            requestHash: reqHash,
+            correlationId: req.correlationId,
+          });
+          return {
+            status: 200 as const,
+            body: {
+              changeRequest: persisted.changeRequest,
+              conflicts: persisted.conflicts,
+              meta: await buildMeta(),
+            },
+          };
+        } catch (dbErr) {
+          const dbErrMsg = dbErr instanceof Error ? dbErr.message : 'PostgreSQL commit failed after Graph rollback.';
+          const splitCr: PolicyChangeRequest = {
+            ...rollingBackCr,
+            status: 'Rollback Applied',
+            lastDeploymentError: dbErrMsg,
+            recoveryNotes:
+              'Graph rollback succeeded, but local DB commit failed. Reconcile to complete rollback state locally.',
+          };
+          await repository
+            .updateChangeRequest(splitCr, undefined, null, { expectedStatuses: ['Rolling Back'] })
+            .catch(() => undefined);
+          await repository
+            .recordSystemEvent(
+              'error',
+              'graph-db-split-state',
+              `Graph rollback succeeded for ${cr.id} but local PostgreSQL commit failed: ${dbErrMsg}`,
+              { changeRequestId: cr.id, error: dbErrMsg }
+            )
+            .catch(() => undefined);
+          return {
+            status: 503 as const,
+            body: {
+              error:
+                'Graph rollback succeeded, but local database commit failed. Run change-request reconciliation to recover local state.',
+              code: 'ROLLBACK_DB_COMMIT_FAILED_RECOVERY_REQUIRED',
+              changeRequest: splitCr,
+            },
+          };
+        }
+      },
+      { lockOwner: req.correlationId }
+    );
+
+    if (!lease.acquired) {
       res.status(409).json({
         error: 'Deployment or rollback is already in progress for this change request.',
         code: 'CHANGE_REQUEST_IN_FLIGHT',
@@ -2023,125 +2229,68 @@ apiRouter.post(
       return;
     }
 
-    try {
-      const cr = await repository.getChangeRequest(crId);
-      if (!cr) {
-        res.status(404).json({ error: 'Change request not found.' });
-        return;
-      }
-      if (cr.status !== 'Deployed') {
-        res.status(409).json({ error: 'Only Deployed change requests can be rolled back.' });
-        return;
-      }
+    res.status(lease.result.status).json(lease.result.body);
+  }
+);
 
-      if (
-        !(await enforceWriteSafeguards(req, res, 'Update Ring', cr.title, 'Rollback Policy Configuration', {
-          allowInLiveGraphGovernance: true,
-        }))
-      ) {
-        return;
-      }
+apiRouter.post(
+  '/change-requests/reconcile',
+  requireAuth,
+  requireRole(['Global Update Administrator', 'Intune Policy Operator']),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const summary = await reconcileStuckChangeRequests({
+      email: req.sessionUser?.email ?? 'operator@tenant',
+      displayName: req.sessionUser?.displayName ?? 'Operator',
+      role: req.sessionUser?.role ?? 'Intune Policy Operator',
+      sourceIp: getTrustedClientIp(req),
+    });
+    res.json({
+      summary,
+      changeRequests: await repository.listChangeRequests(),
+      meta: await buildMeta(),
+    });
+  }
+);
 
-      const actorEmail = req.sessionUser?.email ?? 'admin@tenant';
-      const updateRings = await repository.listUpdateRings();
-      const targetRing = cr.targetPolicyId ? updateRings.find((r) => r.id === cr.targetPolicyId) : undefined;
-
-      try {
-        await executePolicyChangeOnGraph(cr, actorEmail, targetRing, true);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Microsoft Graph policy rollback failed.';
-        if (err instanceof UnsupportedGraphOperationError) {
-          res.status(501).json({ error: msg, code: err.code });
-          return;
-        }
-        const statusCode = err instanceof GraphApiError && err.status >= 400 ? err.status : 502;
-        res.status(statusCode).json({ error: msg, code: 'GRAPH_ROLLBACK_FAILED' });
-        return;
-      }
-
-      const responseConflicts = await repository.withAuditTransaction(async (tx) => {
-        if (targetRing && cr.previousSnapshot) {
-          if (typeof cr.previousSnapshot.featureUpdateDeferralDays === 'number') {
-            targetRing.featureUpdateDeferralDays = cr.previousSnapshot.featureUpdateDeferralDays;
-          }
-          if (typeof cr.previousSnapshot.qualityUpdateDeferralDays === 'number') {
-            targetRing.qualityUpdateDeferralDays = cr.previousSnapshot.qualityUpdateDeferralDays;
-          }
-          if (cr.previousSnapshot.status === 'Active' || cr.previousSnapshot.status === 'Paused') {
-            targetRing.status = cr.previousSnapshot.status;
-          }
-          targetRing.lastModified = new Date().toISOString();
-          targetRing.modifiedBy = actorEmail;
-
-          await repository.saveUpdateRing(targetRing, tx);
-          await repository.addPolicyVersion(
-            {
-              policyId: targetRing.id,
-              policyName: targetRing.name,
-              snapshot: { ...targetRing },
-              changedBy: targetRing.modifiedBy,
-              changeRequestId: `${cr.id}-rollback`,
-            },
-            tx
-          );
-        }
-
-        cr.status = 'Rolled Back';
-        cr.rollbackIdempotencyKey = idempotencyKey;
-        cr.rolledBackAt = new Date().toISOString();
-        cr.rollbackNotes =
-          'Intune policy configuration reverted to pre-change snapshot. Note: OS-level updates already installed on endpoints require separate WUfB uninstall/recovery remediation.';
-
-        await repository.updateChangeRequest(cr, undefined, tx);
-        await repository.recordPolicyDeployment(
+apiRouter.post(
+  '/change-requests/:id/reconcile',
+  requireAuth,
+  requireRole(['Global Update Administrator', 'Intune Policy Operator']),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const crId = String(req.params.id);
+    const lease = await withDistributedLockLease(
+      `cr-mutation:${crId}`,
+      async () =>
+        reconcileSingleChangeRequest(
+          crId,
           {
-            changeRequestId: cr.id,
-            policyId: cr.targetPolicyId || cr.id,
-            apiPlane: cr.impact.apiPlane,
-            outcome: 'Rolled Back',
-            details: cr.rollbackNotes,
-            executedBy: actorEmail,
+            email: req.sessionUser?.email ?? 'operator@tenant',
+            displayName: req.sessionUser?.displayName ?? 'Operator',
+            role: req.sessionUser?.role ?? 'Intune Policy Operator',
+            sourceIp: getTrustedClientIp(req),
           },
-          tx
-        );
+          req.correlationId
+        ),
+      { lockOwner: req.correlationId }
+    );
 
-        const conflictsAfter = await repository.detectPolicyConflicts();
-        await repository.saveIdempotencyRecord(
-          {
-            idempotencyKey,
-            operation: 'rollback-cr',
-            resourceId: cr.id,
-            actorEmail,
-            requestHash: reqHash,
-            responseStatus: 200,
-            responseBody: { changeRequest: cr, conflicts: conflictsAfter },
-          },
-          tx
-        );
-
-        return {
-          result: conflictsAfter,
-          audit: {
-            entry: buildAuditEntry(req, {
-              action: 'Rolled Back Policy Configuration',
-              targetType: 'Update Ring',
-              targetName: `${cr.id}: ${cr.targetPolicyName}`,
-              result: 'Success',
-              details: cr.rollbackNotes,
-            }),
-            correlationId: req.correlationId,
-          },
-        };
+    if (!lease.acquired) {
+      res.status(409).json({
+        error: 'Deployment or rollback lock is currently held by another worker.',
+        code: 'CHANGE_REQUEST_IN_FLIGHT',
       });
-
-      res.json({
-        changeRequest: cr,
-        conflicts: responseConflicts,
-        meta: await buildMeta(),
-      });
-    } finally {
-      await repository.releaseDistributedLock(lockName, lockOwner);
+      return;
     }
+
+    if (!lease.result) {
+      res.status(404).json({ error: 'Change request not found.' });
+      return;
+    }
+
+    res.json({
+      ...lease.result,
+      meta: await buildMeta(),
+    });
   }
 );
 

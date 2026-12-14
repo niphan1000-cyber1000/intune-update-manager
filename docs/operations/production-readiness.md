@@ -184,3 +184,18 @@ When Azure Container Apps issues a `SIGTERM`:
    - Image builds and pushes execute on a VNet-connected runner inside `snet-ci-runner` (configured via GitHub Actions `vars.AZURE_PRIVATE_RUNNER`, defaulting to `self-hosted`).
    - Before `az acr login` and `docker push`, `.github/workflows/azure-deploy.yml` explicitly verifies `publicNetworkAccess == "Disabled"` and checks that `${ACR_NAME}.azurecr.io` resolves to an RFC 1918 Private Endpoint IP rather than a public endpoint.
 
+---
+
+## 10. Durable Deployment Recovery, Lease Renewal & Network Hardening (R5.3.4)
+
+1. **Three-Phase Change Request State Machine (`006_r5_deployment_recovery.sql`):**
+   - Policy deployments transition atomically via conditional PostgreSQL updates: `Approved | Deployment Failed -> Deploying -> Graph Applied -> Deployed` (and symmetrically `Deployed | Rollback Failed -> Rolling Back -> Rollback Applied -> Rolled Back`).
+   - If Microsoft Graph mutation succeeds but the subsequent PostgreSQL commit fails, the server persists checkpoint `Graph Applied` (returning HTTP `503 DEPLOYMENT_DB_COMMIT_FAILED_RECOVERY_REQUIRED`) instead of losing state or repeating non-idempotent Graph `POST` mutations.
+   - Operators and startup reconciliation (`reconcileStuckChangeRequests()` via `POST /api/change-requests/:id/reconcile` or `POST /api/change-requests/reconcile`) inspect checkpoints read-only against live Microsoft Graph and complete local database state cleanly.
+2. **Renewable Distributed Lock Leases (`withDistributedLockLease`):**
+   - Approval, break-glass override, deploy, and rollback operations acquire `180s` PostgreSQL distributed locks renewed automatically every `45s`, preventing lock expiration during slow Graph retry backoffs.
+3. **Outbound Webhook Validation & Pinned Transport:**
+   - Outbound operational alert webhooks validate DNS records against private, loopback, CGNAT, and link-local ranges prior to connection, connect exclusively to validated public IP addresses with TLS SNI pinning, and reject HTTP `3xx` redirects without following (`Blocked (Redirect)`).
+4. **Graph Sync & Telemetry Integrity:**
+   - Truncated Graph delta/full syncs preserve cached device inventory (`Partial` status without advancing `@odata.deltaLink`), validate pagination URLs explicitly, separate Intune device compliance from Windows Update telemetry, and verify x64/arm64 Windows 11 hardware eligibility accurately.
+

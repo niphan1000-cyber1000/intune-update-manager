@@ -9,7 +9,7 @@ import { fileURLToPath } from 'url';
 import { isProductionEnvironment, validateRuntimeConfiguration } from './server/config/envValidation.ts';
 import { ensureDatabaseSchema, verifySchemaUpToDate } from './server/db/migrate.ts';
 import { closePool, isDatabaseConfigured, verifyDatabaseHealth } from './server/db/pool.ts';
-import { DatabaseUnavailableError, repository } from './server/db/repository.ts';
+import { ConflictError, DatabaseUnavailableError, repository } from './server/db/repository.ts';
 import {
   isSessionSecretValidForProduction,
   requireAuth,
@@ -19,6 +19,7 @@ import {
 import { apiRouter } from './server/routes/api.ts';
 import { isEntraSsoConfigured } from './server/services/entraAuth.ts';
 import { getGraphIntegrationStatus } from './server/services/graphAdapter.ts';
+import { reconcileStuckChangeRequests } from './server/services/deploymentRecovery.ts';
 import { startSyncScheduler, stopSyncScheduler } from './server/services/syncWorker.ts';
 import { recordHttpTelemetry, renderPrometheusMetrics } from './server/services/telemetry.ts';
 
@@ -218,6 +219,14 @@ export function createApiApp() {
       res.status(503).json({
         error: err.message,
         code: 'DATABASE_UNAVAILABLE',
+        correlationId: req.correlationId,
+      });
+      return;
+    }
+    if (err instanceof ConflictError) {
+      res.status(409).json({
+        error: err.message,
+        code: err.code,
         correlationId: req.correlationId,
       });
       return;
@@ -424,6 +433,16 @@ export class ErrorOverlay {}
 
   const server = app.listen(PORT, HOST, () => {
     startSyncScheduler();
+    if (schemaReady && process.env.NODE_ENV !== 'test') {
+      const recoveryTimer = setTimeout(() => {
+        reconcileStuckChangeRequests().catch((err) => {
+          console.error('[Startup CR Reconciliation Failed]', err instanceof Error ? err.message : err);
+        });
+      }, 2000);
+      if (typeof recoveryTimer.unref === 'function') {
+        recoveryTimer.unref();
+      }
+    }
     console.log(
       JSON.stringify({
         level: 'info',

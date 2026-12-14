@@ -56,6 +56,13 @@ interface RawGraphDevice {
   processorArchitecture?: string;
   cpuCompatible?: boolean;
   windows11ReadinessStatus?: 'capable' | 'notCapable' | 'unknown' | 'upgraded';
+  windowsUpdateState?: string;
+  qualityUpdateStatus?: string;
+  updateState?: string;
+  updateStatus?: string;
+  pendingUpdatesCount?: number;
+  lastUpdateErrorCode?: string;
+  lastUpdateErrorMessage?: string;
   hardwareInformation?: {
     tpmSpecificationVersion?: string;
     tpmVersion?: string;
@@ -254,6 +261,8 @@ function assessHardwareReadiness(
   const cpuCompatible: boolean | null =
     typeof raw.cpuCompatible === 'boolean'
       ? raw.cpuCompatible
+      : archRaw === 'x64' || archRaw === 'arm64' || archRaw === 'amd64'
+      ? true
       : archRaw === 'x86' || archRaw === 'arm'
       ? false
       : null;
@@ -269,8 +278,6 @@ function assessHardwareReadiness(
     typeof freeBytes === 'number' && Number.isFinite(freeBytes) && freeBytes >= 0
       ? Number((freeBytes / 1024 ** 3).toFixed(1))
       : null;
-
-
 
   const explicitStatus = raw.windows11ReadinessStatus;
   const hasFailedSignal =
@@ -292,6 +299,24 @@ function assessHardwareReadiness(
         ramGb,
         storageFreeGb,
         assessmentSource: 'Graph Hardware Telemetry Check',
+      },
+    };
+  }
+
+  if (explicitStatus === 'upgraded' || (majorBuild !== null && majorBuild >= 22000)) {
+    return {
+      windows11Eligible: true,
+      hardwareReadiness: {
+        status: 'Already Windows 11',
+        tpmStatus,
+        secureBootStatus,
+        cpuCompatible,
+        ramGb,
+        storageFreeGb,
+        assessmentSource:
+          explicitStatus === 'upgraded'
+            ? 'Intune Readiness Report'
+            : 'OS Build Telemetry (Windows 11 Active)',
       },
     };
   }
@@ -358,6 +383,63 @@ function mapGraphAutoMode(mode?: string): UpdateRingPolicy['autoRestartBehavior'
   }
 }
 
+function deriveExplicitUpdateStatus(raw: RawGraphDevice): ManagedWindowsDevice['updateStatus'] {
+  const rawSignal = (
+    raw.updateStatus ||
+    raw.windowsUpdateState ||
+    raw.qualityUpdateStatus ||
+    raw.updateState ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+
+  if (raw.lastUpdateErrorCode && raw.lastUpdateErrorCode.trim()) {
+    return 'Failed';
+  }
+
+  if (rawSignal) {
+    if (
+      rawSignal === 'uptodate' ||
+      rawSignal === 'up to date' ||
+      rawSignal === 'installed' ||
+      rawSignal === 'succeeded' ||
+      rawSignal === 'current'
+    ) {
+      return 'Up to date';
+    }
+    if (
+      rawSignal === 'pendingrestart' ||
+      rawSignal === 'pending restart' ||
+      rawSignal === 'rebootrequired' ||
+      rawSignal === 'restartrequired'
+    ) {
+      return 'Pending restart';
+    }
+    if (rawSignal === 'downloading' || rawSignal === 'inprogress' || rawSignal === 'offering') {
+      return 'Downloading';
+    }
+    if (
+      rawSignal === 'pendinginstall' ||
+      rawSignal === 'pending install' ||
+      rawSignal === 'pending' ||
+      rawSignal === 'scheduled'
+    ) {
+      return 'Pending install';
+    }
+    if (rawSignal === 'failed' || rawSignal === 'error' || rawSignal === 'alerted') {
+      return 'Failed';
+    }
+  }
+
+  if (typeof raw.pendingUpdatesCount === 'number' && Number.isFinite(raw.pendingUpdatesCount)) {
+    if (raw.pendingUpdatesCount > 0) return 'Pending install';
+    if (raw.pendingUpdatesCount === 0) return 'Up to date';
+  }
+
+  return 'Unknown';
+}
+
 export function normalizeGraphDevice(
   raw: RawGraphDevice,
   staleThresholdDays: number,
@@ -379,32 +461,48 @@ export function normalizeGraphDevice(
   const complianceRaw = (raw.complianceState || '').trim().toLowerCase();
 
   let complianceStatus: ManagedWindowsDevice['complianceStatus'];
-  let updateStatus: ManagedWindowsDevice['updateStatus'];
-  let securityState: ManagedWindowsDevice['securityState'];
-
   if (isStale) {
     complianceStatus = 'Non-compliant';
-    updateStatus = 'Stale (>90d)';
-    securityState = 'Not checked in 90+ days';
   } else if (!lastCheckIn || meta.version === 'Unknown') {
     complianceStatus = 'Unknown';
-    updateStatus = 'Unknown';
-    securityState = 'Unknown build';
   } else if (complianceRaw === 'noncompliant' || complianceRaw === 'conflict' || complianceRaw === 'error') {
     complianceStatus = 'Non-compliant';
-    updateStatus = 'Failed';
-    securityState = 'Critical';
   } else if (complianceRaw === 'ingraceperiod') {
     complianceStatus = 'In grace period';
-    updateStatus = 'Pending install';
-    securityState = 'Exposed';
   } else if (complianceRaw === 'compliant') {
     complianceStatus = 'Compliant';
-    updateStatus = 'Up to date';
-    securityState = 'Current';
   } else {
     complianceStatus = 'Unknown';
+  }
+
+  // Strictly decouple Windows Update telemetry from Intune Device Compliance state
+  let updateStatus: ManagedWindowsDevice['updateStatus'];
+  if (isStale) {
+    updateStatus = 'Stale (>90d)';
+  } else if (!lastCheckIn || meta.version === 'Unknown') {
     updateStatus = 'Unknown';
+  } else {
+    updateStatus = deriveExplicitUpdateStatus(raw);
+  }
+
+  let securityState: ManagedWindowsDevice['securityState'];
+  if (isStale) {
+    securityState = 'Not checked in 90+ days';
+  } else if (!lastCheckIn || meta.version === 'Unknown') {
+    securityState = 'Unknown build';
+  } else if (updateStatus === 'Failed') {
+    securityState = 'Critical';
+  } else if (
+    updateStatus === 'Downloading' ||
+    updateStatus === 'Pending install' ||
+    updateStatus === 'Pending restart'
+  ) {
+    securityState = 'Exposed';
+  } else if (updateStatus === 'Up to date') {
+    securityState = 'Current';
+  } else if (complianceStatus === 'Non-compliant') {
+    securityState = 'Exposed';
+  } else {
     securityState = 'Unknown build';
   }
 
@@ -413,6 +511,13 @@ export function normalizeGraphDevice(
     raw.isEncrypted === true ? true : raw.isEncrypted === false ? false : null;
   const bitLockerStatus: BitLockerStatus =
     bitLockerEncrypted === true ? 'Encrypted' : bitLockerEncrypted === false ? 'Not Encrypted' : 'Unknown';
+
+  const pendingUpdatesCount =
+    typeof raw.pendingUpdatesCount === 'number' && Number.isFinite(raw.pendingUpdatesCount) && raw.pendingUpdatesCount >= 0
+      ? Math.round(raw.pendingUpdatesCount)
+      : updateStatus === 'Up to date' || updateStatus === 'Unknown'
+      ? 0
+      : 1;
 
   return {
     id: raw.id,
@@ -434,7 +539,9 @@ export function normalizeGraphDevice(
     deploymentGroupId: groupMapping?.deploymentGroupId || '',
     deploymentGroup: groupMapping?.deploymentGroup || 'Unassigned',
     ringName: groupMapping?.ringName || 'Unassigned',
-    pendingUpdatesCount: updateStatus === 'Up to date' || updateStatus === 'Unknown' ? 0 : 1,
+    pendingUpdatesCount,
+    lastErrorCode: raw.lastUpdateErrorCode?.trim() || undefined,
+    lastErrorMessage: raw.lastUpdateErrorMessage?.trim() || undefined,
     bitLockerEncrypted,
     bitLockerStatus,
     windows11Eligible: readiness.windows11Eligible,
@@ -885,7 +992,7 @@ export async function runGraphSync(
       deploymentGroups: syncedGroups.length > 0 ? syncedGroups : undefined,
     });
 
-    if (deviceDelta.deltaLink) {
+    if (!deviceDelta.truncated && deviceDelta.deltaLink) {
       await repository.setSyncDeltaLink(DEVICE_DELTA_RESOURCE_KEY, deviceDelta.deltaLink);
     }
 
@@ -903,10 +1010,11 @@ export async function runGraphSync(
 
     const completedAt = new Date().toISOString();
     const durationMs = Date.now() - startedMs;
+    const deltaTokenSaved = Boolean(!deviceDelta.truncated && deviceDelta.deltaLink);
     const job: GraphSyncJob = {
       id: jobId,
       syncType,
-      status: 'Succeeded',
+      status: anyTruncated ? 'Partial' : 'Succeeded',
       startedAt,
       completedAt,
       devicesSynced: normalizedDevices.length,
@@ -917,7 +1025,7 @@ export async function runGraphSync(
         syncedDriverPolicies.length,
       pagesFetched: totalPages,
       removedCount: deviceDelta.removedIds.length,
-      deltaTokenSaved: Boolean(deviceDelta.deltaLink),
+      deltaTokenSaved,
       truncated: anyTruncated,
       warnings: warnings.length > 0 ? warnings : undefined,
       durationMs,
@@ -1005,7 +1113,9 @@ export async function getSyncStatusSummary() {
     repository.listSyncJobs(),
     repository.isDistributedLockActive(GRAPH_SYNC_LOCK_NAME).catch(() => false),
   ]);
-  const lastSuccess = jobs.find((j) => j.status === 'Succeeded' || j.status === 'Skipped (Mock Mode)');
+  const lastSuccess = jobs.find(
+    (j) => j.status === 'Succeeded' || j.status === 'Partial' || j.status === 'Skipped (Mock Mode)'
+  );
   return {
     syncInFlight: lockActive,
     lastSyncedAt: graphClient.getHealthSnapshot().lastSyncedAt || lastSuccess?.completedAt || null,

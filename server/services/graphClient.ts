@@ -383,7 +383,18 @@ class MicrosoftGraphClient {
       }
       pagesFetched += 1;
       const next = page['@odata.nextLink'];
-      nextUrl = next && isAllowedMicrosoftGraphUrl(next) ? next : undefined;
+      if (next) {
+        if (!isAllowedMicrosoftGraphUrl(next)) {
+          throw new GraphApiError(
+            'Blocked untrusted @odata.nextLink URL outside Microsoft Graph allowlist.',
+            502,
+            'INVALID_NEXT_LINK'
+          );
+        }
+        nextUrl = next;
+      } else {
+        nextUrl = undefined;
+      }
     }
 
     const truncated = Boolean(nextUrl);
@@ -431,10 +442,28 @@ class MicrosoftGraphClient {
       pagesFetched += 1;
       const next = page['@odata.nextLink'];
       const delta = page['@odata.deltaLink'];
-      if (delta && isAllowedMicrosoftGraphUrl(delta)) {
+      if (delta) {
+        if (!isAllowedMicrosoftGraphUrl(delta)) {
+          throw new GraphApiError(
+            'Blocked untrusted @odata.deltaLink URL outside Microsoft Graph allowlist.',
+            502,
+            'INVALID_DELTA_LINK'
+          );
+        }
         deltaLink = delta;
       }
-      nextUrl = next && isAllowedMicrosoftGraphUrl(next) ? next : undefined;
+      if (next) {
+        if (!isAllowedMicrosoftGraphUrl(next)) {
+          throw new GraphApiError(
+            'Blocked untrusted @odata.nextLink URL outside Microsoft Graph allowlist.',
+            502,
+            'INVALID_NEXT_LINK'
+          );
+        }
+        nextUrl = next;
+      } else {
+        nextUrl = undefined;
+      }
     }
 
     const truncated = Boolean(nextUrl);

@@ -108,7 +108,7 @@ describe('Microsoft Graph Client, Sync Worker & Entra OIDC Controls', () => {
   });
 
   it('normalizes Graph Windows device and WUfB Update Ring payloads and syncs deduplicated records', async () => {
-    const mappedDevice = normalizeGraphDevice(
+    const mappedWithoutUpdateTelemetry = normalizeGraphDevice(
       {
         id: 'graph-dev-01',
         deviceName: 'CORP-SYNC-01',
@@ -121,9 +121,25 @@ describe('Microsoft Graph Client, Sync Worker & Entra OIDC Controls', () => {
       },
       90
     );
-    expect(mappedDevice.windowsVersion).toBe('24H2');
-    expect(mappedDevice.complianceStatus).toBe('Compliant');
-    expect(mappedDevice.updateStatus).toBe('Up to date');
+    expect(mappedWithoutUpdateTelemetry.windowsVersion).toBe('24H2');
+    expect(mappedWithoutUpdateTelemetry.complianceStatus).toBe('Compliant');
+    expect(mappedWithoutUpdateTelemetry.updateStatus).toBe('Unknown');
+    expect(mappedWithoutUpdateTelemetry.hardwareReadiness.status).toBe('Already Windows 11');
+
+    const mappedDecoupled = normalizeGraphDevice(
+      {
+        id: 'graph-dev-02',
+        deviceName: 'CORP-SYNC-02',
+        osVersion: '10.0.26100.3476',
+        complianceState: 'noncompliant',
+        windowsUpdateState: 'upToDate',
+        lastSyncDateTime: new Date().toISOString(),
+        isEncrypted: false,
+      },
+      90
+    );
+    expect(mappedDecoupled.complianceStatus).toBe('Non-compliant');
+    expect(mappedDecoupled.updateStatus).toBe('Up to date');
 
     const mappedRing = normalizeGraphRing({
       id: 'graph-ring-01',

@@ -257,7 +257,13 @@ export interface SessionUser {
 export type ChangeRequestStatus =
   | 'Pending Approval'
   | 'Approved'
+  | 'Deploying'
+  | 'Graph Applied'
+  | 'Deployment Failed'
   | 'Deployed'
+  | 'Rolling Back'
+  | 'Rollback Applied'
+  | 'Rollback Failed'
   | 'Rejected'
   | 'Rolled Back';
 
@@ -296,6 +302,12 @@ export interface PolicyChangeRequest {
   rolledBackAt?: string;
   breakGlassUsed?: boolean;
   breakGlassTicket?: string;
+  graphPolicyId?: string;
+  deploymentAttempts?: number;
+  deploymentStartedAt?: string;
+  graphAppliedAt?: string;
+  lastDeploymentError?: string;
+  recoveryNotes?: string;
 }
 
 export interface IdempotencyRecord {
@@ -353,7 +365,7 @@ export interface ComplianceTrendPoint {
 export interface GraphSyncJob {
   id: string;
   syncType: 'Initial Full' | 'Delta Incremental' | 'Manual';
-  status: 'Succeeded' | 'Failed' | 'Running' | 'Skipped (Mock Mode)';
+  status: 'Succeeded' | 'Partial' | 'Failed' | 'Running' | 'Skipped (Mock Mode)';
   startedAt: string;
   completedAt?: string;
   devicesSynced: number;

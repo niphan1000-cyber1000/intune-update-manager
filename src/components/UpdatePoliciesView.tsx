@@ -7,6 +7,7 @@ import {
   Pause,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   Shield,
   Sliders,
@@ -962,6 +963,12 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
                       {cr.rollbackNotes && (
                         <div className="text-amber-700 dark:text-amber-400 pt-1">{cr.rollbackNotes}</div>
                       )}
+                      {cr.lastDeploymentError && (
+                        <div className="text-red-700 dark:text-red-400 pt-1">{cr.lastDeploymentError}</div>
+                      )}
+                      {cr.recoveryNotes && (
+                        <div className="text-sky-700 dark:text-sky-400 pt-1">{cr.recoveryNotes}</div>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1012,17 +1019,20 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
                           </button>
                         ))}
 
-                      {cr.status === 'Approved' && canWrite && (
+                      {(cr.status === 'Approved' || cr.status === 'Deployment Failed') && canWrite && (
                         <button
                           type="button"
                           onClick={() => {
                             setActionError(null);
                             const idempotencyKey = `deploy-${cr.id}-${Date.now()}`;
                             setPendingAction({
-                              title: 'Deploy Approved Change Request',
+                              title:
+                                cr.status === 'Deployment Failed'
+                                  ? 'Retry Policy Deployment'
+                                  : 'Deploy Approved Change Request',
                               description: `Apply "${cr.title}" (${cr.id}) with Idempotency-Key protection?`,
                               impactSummary: `Updates ${cr.targetPolicyName} and snapshots immutable Policy Version history.`,
-                              confirmLabel: 'Deploy Change',
+                              confirmLabel: cr.status === 'Deployment Failed' ? 'Retry Deploy' : 'Deploy Change',
                               run: async () => {
                                 await apiClient.deployChangeRequest(cr.id, idempotencyKey);
                               },
@@ -1030,31 +1040,63 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
                           }}
                           className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-sky-700 hover:bg-sky-800 rounded whitespace-nowrap"
                         >
-                          <Play className="w-3.5 h-3.5" /> Deploy
+                          <Play className="w-3.5 h-3.5" />{' '}
+                          {cr.status === 'Deployment Failed' ? 'Retry Deploy' : 'Deploy'}
                         </button>
                       )}
 
-                      {cr.status === 'Deployed' && userRole === 'Global Update Administrator' && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setActionError(null);
-                            const idempotencyKey = `rollback-${cr.id}-${Date.now()}`;
-                            setPendingAction({
-                              title: 'Rollback Intune Policy Configuration',
-                              description: `Revert ${cr.targetPolicyName} configuration back to pre-change snapshot? (Note: already-installed Windows OS patches are not uninstalled automatically.)`,
-                              impactSummary: `Reverts Intune ring settings for ${cr.impact.targetGroup} and records new Policy Version.`,
-                              confirmLabel: 'Rollback Configuration',
-                              run: async () => {
-                                await apiClient.rollbackChangeRequest(cr.id, idempotencyKey);
-                              },
-                            });
-                          }}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700 rounded hover:bg-amber-50 dark:hover:bg-amber-900/30 whitespace-nowrap"
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" /> Rollback Config
-                        </button>
-                      )}
+                      {(cr.status === 'Deploying' ||
+                        cr.status === 'Graph Applied' ||
+                        cr.status === 'Rolling Back' ||
+                        cr.status === 'Rollback Applied') &&
+                        canWrite && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActionError(null);
+                              setPendingAction({
+                                title: 'Reconcile Deployment State',
+                                description: `Verify live Microsoft Graph state for "${cr.title}" (${cr.id}) and synchronize local PostgreSQL state without repeating Graph writes.`,
+                                impactSummary: `Checks checkpoint state (${cr.status}) safely and resolves any partial completion.`,
+                                confirmLabel: 'Reconcile State',
+                                run: async () => {
+                                  await apiClient.reconcileChangeRequest(cr.id);
+                                },
+                              });
+                            }}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-sky-800 dark:text-sky-200 border border-sky-300 dark:border-sky-700 rounded hover:bg-sky-50 dark:hover:bg-sky-900/30 whitespace-nowrap"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" /> Reconcile State
+                          </button>
+                        )}
+
+                      {(cr.status === 'Deployed' || cr.status === 'Rollback Failed') &&
+                        userRole === 'Global Update Administrator' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActionError(null);
+                              const idempotencyKey = `rollback-${cr.id}-${Date.now()}`;
+                              setPendingAction({
+                                title:
+                                  cr.status === 'Rollback Failed'
+                                    ? 'Retry Intune Policy Rollback'
+                                    : 'Rollback Intune Policy Configuration',
+                                description: `Revert ${cr.targetPolicyName} configuration back to pre-change snapshot? (Note: already-installed Windows OS patches are not uninstalled automatically.)`,
+                                impactSummary: `Reverts Intune ring settings for ${cr.impact.targetGroup} and records new Policy Version.`,
+                                confirmLabel:
+                                  cr.status === 'Rollback Failed' ? 'Retry Rollback' : 'Rollback Configuration',
+                                run: async () => {
+                                  await apiClient.rollbackChangeRequest(cr.id, idempotencyKey);
+                                },
+                              });
+                            }}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700 rounded hover:bg-amber-50 dark:hover:bg-amber-900/30 whitespace-nowrap"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />{' '}
+                            {cr.status === 'Rollback Failed' ? 'Retry Rollback' : 'Rollback Config'}
+                          </button>
+                        )}
                     </div>
                   </div>
                 ))}

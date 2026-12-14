@@ -389,6 +389,28 @@ export const apiClient = {
     });
   },
 
+  reconcileChangeRequest(id: string) {
+    return requestJson<{
+      reconciled: boolean;
+      outcome: string;
+      changeRequest: PolicyChangeRequest;
+      meta: ApiMeta;
+    }>(`/api/change-requests/${encodeURIComponent(id)}/reconcile`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+
+  reconcileStuckChangeRequests() {
+    return requestJson<{ inspected: number; reconciled: number; errors: number; meta: ApiMeta }>(
+      '/api/change-requests/reconcile',
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }
+    );
+  },
+
   getGroups(): Promise<{
     groups: Array<DeploymentGroup & { devices: ManagedWindowsDevice[] }>;
     meta: ApiMeta;

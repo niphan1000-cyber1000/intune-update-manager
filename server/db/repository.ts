@@ -13,6 +13,7 @@ import type {
   AuditLogEntry,
   BitLockerStatus,
   BreakGlassEvent,
+  ChangeRequestStatus,
   ComplianceTrendPoint,
   DeploymentGroup,
   DeploymentGroupType,
@@ -41,6 +42,15 @@ export class DatabaseUnavailableError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'DatabaseUnavailableError';
+  }
+}
+
+export class ConflictError extends Error {
+  readonly code = 'CONFLICT';
+  readonly status = 409;
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConflictError';
   }
 }
 
@@ -1810,6 +1820,16 @@ export const repository = {
         merged.set(dev.deviceId, dev);
       }
       target.devices = Array.from(merged.values());
+    } else if (payload.isTruncated) {
+      // Never delete/drop previously cached devices when full pagination was truncated
+      const merged = new Map<string, ManagedWindowsDevice>();
+      for (const existing of target.devices) {
+        merged.set(existing.deviceId, existing);
+      }
+      for (const dev of payload.devices) {
+        merged.set(dev.deviceId, dev);
+      }
+      target.devices = Array.from(merged.values());
     } else {
       target.devices = payload.devices;
     }
@@ -1863,12 +1883,19 @@ export const repository = {
           rolled_back_at: Date | null;
           break_glass_used: boolean | null;
           break_glass_ticket: string | null;
+          graph_policy_id: string | null;
+          deployment_attempts: number | null;
+          deployment_started_at: Date | null;
+          graph_applied_at: Date | null;
+          last_deployment_error: string | null;
+          recovery_notes: string | null;
         }>(
           `SELECT id, title, change_type, target_policy_id, target_policy_name, payload_json,
                   previous_snapshot, impact_json, status, requested_by_id, requested_by_email, requested_by_name,
                   requested_at, approved_by_id, approved_by_email, approved_by_name, approved_at, approval_notes,
                   deployed_by_email, deployed_at, idempotency_key, rollback_idempotency_key, rollback_notes, rolled_back_at,
-                  break_glass_used, break_glass_ticket
+                  break_glass_used, break_glass_ticket, graph_policy_id, deployment_attempts,
+                  deployment_started_at, graph_applied_at, last_deployment_error, recovery_notes
            FROM change_requests ORDER BY requested_at DESC LIMIT 200`
         );
         return res.rows.map((r) => ({
@@ -1898,22 +1925,36 @@ export const repository = {
           rolledBackAt: r.rolled_back_at ? safeIso(r.rolled_back_at) : undefined,
           breakGlassUsed: Boolean(r.break_glass_used),
           breakGlassTicket: r.break_glass_ticket ?? undefined,
+          graphPolicyId: r.graph_policy_id ?? undefined,
+          deploymentAttempts: r.deployment_attempts ?? 0,
+          deploymentStartedAt: r.deployment_started_at ? safeIso(r.deployment_started_at) : undefined,
+          graphAppliedAt: r.graph_applied_at ? safeIso(r.graph_applied_at) : undefined,
+          lastDeploymentError: r.last_deployment_error ?? undefined,
+          recoveryNotes: r.recovery_notes ?? undefined,
         }));
       } catch (err) {
         rethrowIfStrict('listChangeRequests', err);
       }
     }
-    return isStrictNoMockData() ? previewChangeRequests.filter((cr) => cr.id !== 'cr-1001') : previewChangeRequests;
+    const list = isStrictNoMockData() ? previewChangeRequests.filter((cr) => cr.id !== 'cr-1001') : previewChangeRequests;
+    return structuredClone(list);
+  },
+
+  async listChangeRequestsNeedingRecovery(): Promise<PolicyChangeRequest[]> {
+    const recoverableStatuses = new Set<ChangeRequestStatus>([
+      'Deploying',
+      'Graph Applied',
+      'Rolling Back',
+      'Rollback Applied',
+    ]);
+    const list = await this.listChangeRequests();
+    return list.filter((cr) => recoverableStatuses.has(cr.status));
   },
 
   async getChangeRequest(id: string): Promise<PolicyChangeRequest | undefined> {
-    const pool = getActivePoolOrThrowInProd();
-    if (pool) {
-      const list = await this.listChangeRequests();
-      return list.find((cr) => cr.id === id);
-    }
     const list = await this.listChangeRequests();
-    return list.find((cr) => cr.id === id);
+    const found = list.find((cr) => cr.id === id);
+    return found ? structuredClone(found) : undefined;
   },
 
   async findChangeRequestByIdempotency(key: string): Promise<PolicyChangeRequest | undefined> {
@@ -1933,7 +1974,8 @@ export const repository = {
       }
     }
     const list = await this.listChangeRequests();
-    return list.find((cr) => cr.idempotencyKey === key || cr.rollbackIdempotencyKey === key);
+    const found = list.find((cr) => cr.idempotencyKey === key || cr.rollbackIdempotencyKey === key);
+    return found ? structuredClone(found) : undefined;
   },
 
   async getIdempotencyRecord(key: string): Promise<IdempotencyRecord | null> {
@@ -2098,28 +2140,36 @@ export const repository = {
   },
 
   async addChangeRequest(cr: PolicyChangeRequest, tx?: PoolClient | null): Promise<void> {
+    const storedCr = structuredClone(cr);
     const executor = tx ?? getActivePoolOrThrowInProd();
     if (executor) {
       try {
         await executor.query(
           `INSERT INTO change_requests (
              id, title, change_type, target_policy_id, target_policy_name, payload_json,
-             previous_snapshot, impact_json, status, requested_by_id, requested_by_email, requested_by_name, requested_at
-           ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8::jsonb,$9,$10,$11,$12,$13)`,
+             previous_snapshot, impact_json, status, requested_by_id, requested_by_email, requested_by_name, requested_at,
+             graph_policy_id, deployment_attempts, deployment_started_at, graph_applied_at, last_deployment_error, recovery_notes
+           ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8::jsonb,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
           [
-            cr.id,
-            cr.title,
-            cr.changeType,
-            cr.targetPolicyId ?? null,
-            cr.targetPolicyName,
-            JSON.stringify(cr.payload),
-            cr.previousSnapshot ? JSON.stringify(cr.previousSnapshot) : null,
-            JSON.stringify(cr.impact),
-            cr.status,
-            cr.requestedById ?? null,
-            cr.requestedByEmail,
-            cr.requestedByName,
-            new Date(cr.requestedAt),
+            storedCr.id,
+            storedCr.title,
+            storedCr.changeType,
+            storedCr.targetPolicyId ?? null,
+            storedCr.targetPolicyName,
+            JSON.stringify(storedCr.payload),
+            storedCr.previousSnapshot ? JSON.stringify(storedCr.previousSnapshot) : null,
+            JSON.stringify(storedCr.impact),
+            storedCr.status,
+            storedCr.requestedById ?? null,
+            storedCr.requestedByEmail,
+            storedCr.requestedByName,
+            new Date(storedCr.requestedAt),
+            storedCr.graphPolicyId ?? null,
+            storedCr.deploymentAttempts ?? 0,
+            storedCr.deploymentStartedAt ? new Date(storedCr.deploymentStartedAt) : null,
+            storedCr.graphAppliedAt ? new Date(storedCr.graphAppliedAt) : null,
+            storedCr.lastDeploymentError ?? null,
+            storedCr.recoveryNotes ?? null,
           ]
         );
         return;
@@ -2128,58 +2178,112 @@ export const repository = {
         rethrowIfStrict('addChangeRequest', err);
       }
     }
-    previewChangeRequests.unshift(cr);
+    previewChangeRequests.unshift(storedCr);
   },
 
   async updateChangeRequest(
     cr: PolicyChangeRequest,
     approvalDecision?: { approverEmail: string; approverName: string; decision: 'Approved' | 'Rejected'; notes?: string },
-    tx?: PoolClient | null
+    tx?: PoolClient | null,
+    options?: { expectedStatuses?: ChangeRequestStatus[] }
   ): Promise<void> {
+    const expectedStatuses = options?.expectedStatuses;
+    const storedCr = structuredClone(cr);
+
     const runQueries = async (client: PoolClient) => {
-      await client.query(
-        `UPDATE change_requests
-         SET status = $2,
-             previous_snapshot = COALESCE($3::jsonb, previous_snapshot),
-             approved_by_id = $4,
-             approved_by_email = $5,
-             approved_by_name = $6,
-             approved_at = $7,
-             approval_notes = $8,
-             deployed_by_email = $9,
-             deployed_at = $10,
-             idempotency_key = $11,
-             rollback_idempotency_key = $12,
-             rollback_notes = $13,
-             rolled_back_at = $14,
-             break_glass_used = $15,
-             break_glass_ticket = $16
-         WHERE id = $1`,
-        [
-          cr.id,
-          cr.status,
-          cr.previousSnapshot ? JSON.stringify(cr.previousSnapshot) : null,
-          cr.approvedById ?? null,
-          cr.approvedByEmail ?? null,
-          cr.approvedByName ?? null,
-          cr.approvedAt ? new Date(cr.approvedAt) : null,
-          cr.approvalNotes ?? null,
-          cr.deployedByEmail ?? null,
-          cr.deployedAt ? new Date(cr.deployedAt) : null,
-          cr.idempotencyKey ?? null,
-          cr.rollbackIdempotencyKey ?? null,
-          cr.rollbackNotes ?? null,
-          cr.rolledBackAt ? new Date(cr.rolledBackAt) : null,
-          Boolean(cr.breakGlassUsed),
-          cr.breakGlassTicket ?? null,
-        ]
-      );
+      const params = [
+        storedCr.id,
+        storedCr.status,
+        storedCr.previousSnapshot ? JSON.stringify(storedCr.previousSnapshot) : null,
+        storedCr.approvedById ?? null,
+        storedCr.approvedByEmail ?? null,
+        storedCr.approvedByName ?? null,
+        storedCr.approvedAt ? new Date(storedCr.approvedAt) : null,
+        storedCr.approvalNotes ?? null,
+        storedCr.deployedByEmail ?? null,
+        storedCr.deployedAt ? new Date(storedCr.deployedAt) : null,
+        storedCr.idempotencyKey ?? null,
+        storedCr.rollbackIdempotencyKey ?? null,
+        storedCr.rollbackNotes ?? null,
+        storedCr.rolledBackAt ? new Date(storedCr.rolledBackAt) : null,
+        Boolean(storedCr.breakGlassUsed),
+        storedCr.breakGlassTicket ?? null,
+        storedCr.graphPolicyId ?? null,
+        storedCr.deploymentAttempts ?? 0,
+        storedCr.deploymentStartedAt ? new Date(storedCr.deploymentStartedAt) : null,
+        storedCr.graphAppliedAt ? new Date(storedCr.graphAppliedAt) : null,
+        storedCr.lastDeploymentError ?? null,
+        storedCr.recoveryNotes ?? null,
+      ];
+
+      if (expectedStatuses && expectedStatuses.length > 0) {
+        const res = await client.query<{ id: string }>(
+          `UPDATE change_requests
+           SET status = $2,
+               previous_snapshot = COALESCE($3::jsonb, previous_snapshot),
+               approved_by_id = $4,
+               approved_by_email = $5,
+               approved_by_name = $6,
+               approved_at = $7,
+               approval_notes = $8,
+               deployed_by_email = $9,
+               deployed_at = $10,
+               idempotency_key = $11,
+               rollback_idempotency_key = $12,
+               rollback_notes = $13,
+               rolled_back_at = $14,
+               break_glass_used = $15,
+               break_glass_ticket = $16,
+               graph_policy_id = $17,
+               deployment_attempts = $18,
+               deployment_started_at = $19,
+               graph_applied_at = $20,
+               last_deployment_error = $21,
+               recovery_notes = $22
+           WHERE id = $1 AND status = ANY($23::text[])
+           RETURNING id`,
+          [...params, expectedStatuses]
+        );
+        if (res.rows.length === 0) {
+          throw new ConflictError(
+            `Change request ${storedCr.id} transitioned concurrently and is no longer in expected state (${expectedStatuses.join(', ')}).`
+          );
+        }
+      } else {
+        await client.query(
+          `UPDATE change_requests
+           SET status = $2,
+               previous_snapshot = COALESCE($3::jsonb, previous_snapshot),
+               approved_by_id = $4,
+               approved_by_email = $5,
+               approved_by_name = $6,
+               approved_at = $7,
+               approval_notes = $8,
+               deployed_by_email = $9,
+               deployed_at = $10,
+               idempotency_key = $11,
+               rollback_idempotency_key = $12,
+               rollback_notes = $13,
+               rolled_back_at = $14,
+               break_glass_used = $15,
+               break_glass_ticket = $16,
+               graph_policy_id = $17,
+               deployment_attempts = $18,
+               deployment_started_at = $19,
+               graph_applied_at = $20,
+               last_deployment_error = $21,
+               recovery_notes = $22
+           WHERE id = $1`,
+          params
+        );
+      }
+
       if (approvalDecision) {
         await client.query(
           `INSERT INTO approval_records (change_request_id, approver_email, approver_name, decision, notes)
            VALUES ($1,$2,$3,$4,$5)`,
           [
-            cr.id,
+            storedCr.id,
             approvalDecision.approverEmail,
             approvalDecision.approverName,
             approvalDecision.decision,
@@ -2189,10 +2293,28 @@ export const repository = {
       }
     };
 
+    const applyInMemory = () => {
+      const idx = previewChangeRequests.findIndex((item) => item.id === storedCr.id);
+      if (idx < 0) {
+        if (expectedStatuses && expectedStatuses.length > 0) {
+          throw new ConflictError(`Change request ${storedCr.id} was not found for state transition.`);
+        }
+        return;
+      }
+      if (expectedStatuses && expectedStatuses.length > 0) {
+        const actualStatus = previewChangeRequests[idx].status;
+        if (!expectedStatuses.includes(actualStatus)) {
+          throw new ConflictError(
+            `Change request ${storedCr.id} is already in "${actualStatus}" (expected: ${expectedStatuses.join(', ')}).`
+          );
+        }
+      }
+      previewChangeRequests[idx] = storedCr;
+    };
+
     if (tx) {
       await runQueries(tx);
-      const idx = previewChangeRequests.findIndex((item) => item.id === cr.id);
-      if (idx >= 0) previewChangeRequests[idx] = cr;
+      applyInMemory();
       return;
     }
 
@@ -2203,16 +2325,18 @@ export const repository = {
         await client.query('BEGIN');
         await runQueries(client);
         await client.query('COMMIT');
+        applyInMemory();
         return;
       } catch (err) {
         await client.query('ROLLBACK').catch(() => undefined);
+        if (err instanceof ConflictError) throw err;
         rethrowIfStrict('updateChangeRequest', err);
+        throw err;
       } finally {
         client.release();
       }
     }
-    const idx = previewChangeRequests.findIndex((item) => item.id === cr.id);
-    if (idx >= 0) previewChangeRequests[idx] = cr;
+    applyInMemory();
   },
 
   async listPolicyVersions(policyId?: string): Promise<PolicyVersionRecord[]> {
