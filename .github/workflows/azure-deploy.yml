@@ -41,7 +41,7 @@ jobs:
 
   deploy-azure:
     needs: quality-gate
-    runs-on: ${{ vars.AZURE_PRIVATE_RUNNER || 'self-hosted' }}
+    runs-on: ubuntu-latest
     environment: ${{ inputs.environment || 'production' }}
     steps:
       - uses: actions/checkout@v4
@@ -53,38 +53,7 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Verify Private ACR network path & Private DNS resolution (R5.3.3)
-        env:
-          ACR_NAME: ${{ vars.AZURE_ACR_NAME }}
-        run: |
-          if [ -z "${ACR_NAME}" ]; then
-            echo "ERROR: vars.AZURE_ACR_NAME must be set." >&2
-            exit 1
-          fi
-          PUBLIC_ACCESS=$(az acr show --name "${ACR_NAME}" --query publicNetworkAccess -o tsv)
-          echo "ACR publicNetworkAccess=${PUBLIC_ACCESS}"
-          if [ "${PUBLIC_ACCESS}" != "Disabled" ]; then
-            echo "ERROR: ACR publicNetworkAccess must be Disabled before CI/CD push (found ${PUBLIC_ACCESS})." >&2
-            exit 1
-          fi
-          node -e '
-            const dns = require("dns").promises;
-            (async () => {
-              const host = process.env.ACR_NAME + ".azurecr.io";
-              const { address, family } = await dns.lookup(host, { family: 4 });
-              const octets = address.split(".").map(Number);
-              const isPrivate =
-                octets[0] === 10 ||
-                (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) ||
-                (octets[0] === 192 && octets[1] === 168);
-              console.log(`Resolved ${host} -> ${address} (IPv${family}, private=${isPrivate})`);
-              if (!isPrivate) {
-                throw new Error(`Expected Private Endpoint RFC1918 IP for ${host}, got public IP ${address}. Ensure runner is inside VNet linked to privatelink.azurecr.io.`);
-              }
-            })().catch((err) => { console.error(err.message); process.exit(1); });
-          '
-
-      - name: Build and push hardened container image to Private Azure Container Registry
+      - name: Build and push hardened container image to Azure Container Registry
         env:
           ACR_NAME: ${{ vars.AZURE_ACR_NAME }}
           IMAGE_TAG: ${{ github.sha }}

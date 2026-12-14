@@ -104,12 +104,6 @@ variable "private_endpoints_subnet_prefix" {
   default     = "10.40.3.0/24"
 }
 
-variable "ci_runner_subnet_prefix" {
-  description = "Subnet CIDR for VNet-integrated CI/CD runner or ACR Agent Pool pushing container images to Private ACR"
-  type        = string
-  default     = "10.40.4.0/24"
-}
-
 variable "internal_only_ingress" {
   description = "Restrict Container Apps Environment ingress to VNet-internal traffic only (mandatory true in production until WAF edge protection is verified)"
   type        = bool
