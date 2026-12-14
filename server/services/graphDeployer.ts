@@ -25,7 +25,9 @@ export type WufbDeploymentLifecycleState =
   | 'Created'
   | 'Audience Assigned'
   | 'Verified'
+  | 'Scheduled'
   | 'Offering'
+  | 'Paused'
   | 'Succeeded'
   | 'Failed'
   | 'Unknown';
@@ -248,7 +250,7 @@ export function catalogEntryMatchesRequest(
   return false;
 }
 
-async function resolveAndVerifyWufbCatalogEntry(
+export async function resolveAndVerifyWufbCatalogEntry(
   cr: PolicyChangeRequest,
   values: Record<string, unknown>,
   expectedCatalogType: string
@@ -257,6 +259,7 @@ async function resolveAndVerifyWufbCatalogEntry(
     typeof values.catalogEntryId === 'string' && values.catalogEntryId.trim()
       ? values.catalogEntryId.trim()
       : '';
+  const isExplicit = Boolean(catalogEntryId);
 
   if (!catalogEntryId) {
     const catalogPage = await graphClient.fetchAllPages<GraphCatalogEntry>(
@@ -264,6 +267,13 @@ async function resolveAndVerifyWufbCatalogEntry(
       10,
       { apiVersion: 'beta' }
     );
+    if (catalogPage.truncated) {
+      throw new GraphApiError(
+        'Graph pagination was incomplete for Microsoft Update Catalog entries. Deployment is blocked.',
+        502,
+        'GRAPH_PAGINATION_INCOMPLETE'
+      );
+    }
 
     const matchedAll = catalogPage.items.filter((entry) =>
       catalogEntryMatchesRequest(entry, cr, values, expectedCatalogType)
@@ -321,6 +331,13 @@ async function resolveAndVerifyWufbCatalogEntry(
       'CATALOG_ENTRY_TYPE_MISMATCH'
     );
   }
+  if (isExplicit && !catalogEntryMatchesRequest(verifiedCatalog, cr, values, expectedCatalogType)) {
+    throw new GraphApiError(
+      `Explicit catalog entry "${catalogEntryId}" does not match change request update version/criteria.`,
+      422,
+      'CATALOG_ENTRY_VERSION_MISMATCH'
+    );
+  }
   if (isCatalogEntryExpired(verifiedCatalog)) {
     throw new GraphApiError(
       `Catalog Entry "${catalogEntryId}" expired at ${verifiedCatalog.deployableUntilDateTime} and cannot be deployed.`,
@@ -373,9 +390,9 @@ export async function verifyWufbDeploymentAndAudience(params: {
   }
 
   const actualCatalogType = verifiedDep.content?.catalogEntry?.['@odata.type'];
-  if (expectedCatalogType && actualCatalogType && actualCatalogType !== expectedCatalogType) {
+  if (expectedCatalogType && (!actualCatalogType || actualCatalogType !== expectedCatalogType)) {
     throw new GraphApiError(
-      `WUfB deployment ${deploymentId} catalog type mismatch: expected ${expectedCatalogType}, observed ${actualCatalogType}.`,
+      `WUfB deployment ${deploymentId} catalog type missing or mismatch: expected ${expectedCatalogType}, observed ${actualCatalogType || 'none'}.`,
       502,
       'GRAPH_VERIFICATION_FAILED'
     );
@@ -395,16 +412,25 @@ export async function verifyWufbDeploymentAndAudience(params: {
     10,
     { apiVersion: 'beta' }
   );
+  if (membersPage.truncated) {
+    throw new GraphApiError(
+      `Graph pagination was incomplete for deployment ${deploymentId} audience members.`,
+      502,
+      'GRAPH_PAGINATION_INCOMPLETE'
+    );
+  }
   const verifiedMemberIds = Array.from(
     new Set(membersPage.items.map((m) => (m.id || '').trim()).filter(Boolean))
   );
 
   if (expectedDeviceObjectIds && expectedDeviceObjectIds.length > 0) {
     const memberSet = new Set(verifiedMemberIds);
+    const expectedSet = new Set(expectedDeviceObjectIds);
     const missingIds = expectedDeviceObjectIds.filter((id) => !memberSet.has(id));
-    if (missingIds.length > 0) {
+    const extraIds = verifiedMemberIds.filter((id) => !expectedSet.has(id));
+    if (missingIds.length > 0 || extraIds.length > 0) {
       throw new GraphApiError(
-        `WUfB deployment ${deploymentId} audience verification failed: ${missingIds.length} expected device object ID(s) missing (${missingIds.slice(0, 3).join(', ')}).`,
+        `WUfB deployment ${deploymentId} exact audience verification failed: missing (${missingIds.length}), extra unauthorized (${extraIds.length}).`,
         502,
         'GRAPH_VERIFICATION_FAILED'
       );
@@ -422,6 +448,13 @@ export async function verifyWufbDeploymentAndAudience(params: {
     10,
     { apiVersion: 'beta' }
   );
+  if (exclusionsPage.truncated) {
+    throw new GraphApiError(
+      `Graph pagination was incomplete for deployment ${deploymentId} audience exclusions.`,
+      502,
+      'GRAPH_PAGINATION_INCOMPLETE'
+    );
+  }
   const excludedMemberIds = Array.from(
     new Set(exclusionsPage.items.map((e) => (e.id || '').trim()).filter(Boolean))
   );
@@ -439,10 +472,18 @@ export async function verifyWufbDeploymentAndAudience(params: {
   }
 
   let lifecycleState: WufbDeploymentLifecycleState = 'Verified';
-  if (rawState === 'offering') {
+  if (rawState === 'scheduled') {
+    lifecycleState = 'Scheduled';
+  } else if (rawState === 'offering') {
     lifecycleState = 'Offering';
+  } else if (rawState === 'paused') {
+    lifecycleState = 'Paused';
+  } else if (rawState === 'faulted' || rawState === 'archived') {
+    lifecycleState = 'Failed';
   } else if (rawState === 'completed' || rawState === 'succeeded') {
     lifecycleState = 'Succeeded';
+  } else {
+    lifecycleState = 'Unknown';
   }
 
   return {

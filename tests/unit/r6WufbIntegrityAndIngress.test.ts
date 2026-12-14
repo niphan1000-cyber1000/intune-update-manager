@@ -194,12 +194,29 @@ describe('R6 WUfB Deployment Integrity, Catalog Matching & Ingress Policy Suite'
           if (url.includes('login.microsoftonline.com')) {
             return new Response(JSON.stringify({ access_token: 'tok-comp', expires_in: 3600 }), { status: 200 });
           }
+          if (url.endsWith('/beta/admin/windows/updates/catalog/entries')) {
+            return new Response(
+              JSON.stringify({
+                value: [
+                  {
+                    id: 'cat-24h2-ok',
+                    '@odata.type': '#microsoft.graph.windowsUpdates.featureUpdateCatalogEntry',
+                    displayName: 'Windows 11, version 24H2',
+                    version: '24H2',
+                    deployableUntilDateTime: '2029-12-31T00:00:00Z',
+                  },
+                ],
+              }),
+              { status: 200 }
+            );
+          }
           if (url.endsWith('/beta/admin/windows/updates/catalog/entries/cat-24h2-ok')) {
             return new Response(
               JSON.stringify({
                 '@odata.type': '#microsoft.graph.windowsUpdates.featureUpdateCatalogEntry',
                 id: 'cat-24h2-ok',
                 displayName: 'Windows 11, version 24H2',
+                version: '24H2',
                 deployableUntilDateTime: '2029-12-31T00:00:00Z',
               }),
               { status: 200 }
@@ -262,7 +279,7 @@ describe('R6 WUfB Deployment Integrity, Catalog Matching & Ingress Policy Suite'
     };
 
     const cr = buildFeatureCr({
-      payload: { catalogEntryId: 'cat-24h2-ok', assignedGroupId: 'grp-pilot-entra' },
+      payload: { catalogEntryId: 'cat-24h2-ok', targetVersion: '24H2', assignedGroupId: 'grp-pilot-entra' },
     });
 
     // Case A: updateAudienceById fails -> triggers compensating DELETE
