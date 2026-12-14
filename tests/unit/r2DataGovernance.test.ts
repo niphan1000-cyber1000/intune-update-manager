@@ -123,8 +123,16 @@ describe('R2 Data Governance Suite (R2.1 – R2.5)', () => {
 
   it('R2.2: discovers ordered SQL migrations with SHA-256 checksums and rejects checksum tampering', () => {
     const migrations = discoverMigrations();
-    expect(migrations.length).toBeGreaterThanOrEqual(6);
-    expect(migrations.map((m) => m.filename.slice(0, 3))).toEqual(['001', '002', '003', '004', '005', '006']);
+    expect(migrations.length).toBeGreaterThanOrEqual(7);
+    expect(migrations.map((m) => m.filename.slice(0, 3))).toEqual([
+      '001',
+      '002',
+      '003',
+      '004',
+      '005',
+      '006',
+      '007',
+    ]);
     for (const m of migrations) {
       expect(m.checksumSha256).toMatch(/^[a-f0-9]{64}$/);
       expect(m.sql.length).toBeGreaterThan(20);

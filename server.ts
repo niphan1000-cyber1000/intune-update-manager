@@ -16,6 +16,7 @@ import {
   requireRole,
   verifyPlaintextSecretConstantTime,
 } from './server/middleware/auth.ts';
+import { PostgresRateLimitStore } from './server/middleware/bruteForce.ts';
 import { apiRouter } from './server/routes/api.ts';
 import { isEntraSsoConfigured } from './server/services/entraAuth.ts';
 import { getGraphIntegrationStatus } from './server/services/graphAdapter.ts';
@@ -88,12 +89,13 @@ export function createApiApp() {
     next();
   });
 
-  // Rate limiting for API and stricter limiter for authentication endpoints
+  // Rate limiting for API and stricter limiter for authentication endpoints (shared across replicas via PostgreSQL)
   const apiLimiter = rateLimit({
     windowMs: 60 * 1000,
     max: process.env.NODE_ENV === 'test' ? 2000 : 240,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
+    store: new PostgresRateLimitStore('api:'),
     message: { error: 'Too many API requests. Please slow down.', code: 'RATE_LIMITED' },
   });
 
@@ -102,6 +104,7 @@ export function createApiApp() {
     max: process.env.NODE_ENV === 'test' ? 500 : 30,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
+    store: new PostgresRateLimitStore('auth:'),
     message: { error: 'Too many authentication attempts. Try again shortly.', code: 'AUTH_RATE_LIMITED' },
   });
 

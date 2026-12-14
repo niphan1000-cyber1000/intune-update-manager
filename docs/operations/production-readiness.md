@@ -199,3 +199,15 @@ When Azure Container Apps issues a `SIGTERM`:
 4. **Graph Sync & Telemetry Integrity:**
    - Truncated Graph delta/full syncs preserve cached device inventory (`Partial` status without advancing `@odata.deltaLink`), validate pagination URLs explicitly, separate Intune device compliance from Windows Update telemetry, and verify x64/arm64 Windows 11 hardware eligibility accurately.
 
+---
+
+## 11. Shared Anti-Brute-Force & Rate-Limit Counters Across Replicas (R5.3.5)
+
+1. **PostgreSQL-Backed Lockout Table (`007_r5_shared_bruteforce.sql`):**
+   - `auth_lockouts` stores per-identity/IP authentication failure counters (`failures`, `first_failure_at`, `last_failure_at`, `locked_until`) using database `NOW()` timestamps and atomic `INSERT ... ON CONFLICT (lockout_key) DO UPDATE` upserts.
+   - Because all Azure Container Apps replicas share the same PostgreSQL row state, an attacker spreading failed passcode or break-glass attempts across multiple replicas still trips the exact 5-attempt / 15-minute lockout and triggers a single deduplicated SIEM operational alert.
+2. **Distributed Auth & API Rate-Limit Buckets (`PostgresRateLimitStore`):**
+   - `express-rate-limit` instances on `/api/auth` (`auth:` prefix) and `/api` (`api:` prefix) share atomic hit counters and sliding `reset_at` windows via `rate_limit_buckets`, eliminating per-replica bypasses without introducing a separate Redis dependency.
+3. **Automatic Retention Hygiene (`server/db/maintenance.ts`):**
+   - `runDataRetentionMaintenance()` prunes expired `auth_lockouts` rows (`locked_until <= NOW()` or stale unlocked windows) and expired `rate_limit_buckets` rows (`reset_at <= NOW()`) atomically alongside session and OIDC state cleanup.
+

@@ -451,7 +451,7 @@ apiRouter.post('/auth/elevate', requireAuth, async (req: AuthenticatedRequest, r
 
   const clientIp = getTrustedClientIp(req);
   const lockoutKey = `elevate:${clientIp}:${req.sessionUser?.email || 'anonymous'}`;
-  const lockout = checkLockoutStatus(lockoutKey);
+  const lockout = await checkLockoutStatus(lockoutKey);
   if (lockout.isLocked) {
     res.setHeader('Retry-After', String(lockout.retryAfterSeconds));
     res.status(429).json({
@@ -509,7 +509,7 @@ apiRouter.post('/auth/elevate', requireAuth, async (req: AuthenticatedRequest, r
     return;
   }
 
-  recordAuthSuccess(lockoutKey);
+  await recordAuthSuccess(lockoutKey);
 
   const members = await repository.listRbacMembers();
   const targetMember =
@@ -1544,7 +1544,7 @@ apiRouter.post(
 
     const clientIp = getTrustedClientIp(req);
     const bgLockoutKey = `break-glass:${clientIp}:${req.sessionUser?.email || 'admin'}`;
-    const bgLockout = checkLockoutStatus(bgLockoutKey);
+    const bgLockout = await checkLockoutStatus(bgLockoutKey);
     if (bgLockout.isLocked) {
       res.setHeader('Retry-After', String(bgLockout.retryAfterSeconds));
       res.status(429).json({
@@ -1596,7 +1596,7 @@ apiRouter.post(
         });
         return;
       }
-      recordAuthSuccess(bgLockoutKey);
+      await recordAuthSuccess(bgLockoutKey);
     }
 
     const lease = await withDistributedLockLease(

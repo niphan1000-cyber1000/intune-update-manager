@@ -12,6 +12,8 @@ export interface RetentionReport {
   sessionsDeleted: number;
   oidcStatesDeleted: number;
   distributedLocksDeleted: number;
+  authLockoutsDeleted: number;
+  rateLimitBucketsDeleted: number;
   auditLogsArchived: number;
   archiveLogsExportedAndPurged: number;
   systemEventsDeleted: number;
@@ -62,6 +64,8 @@ export async function runDataRetentionMaintenance(): Promise<RetentionReport> {
     sessionsDeleted: 0,
     oidcStatesDeleted: 0,
     distributedLocksDeleted: 0,
+    authLockoutsDeleted: 0,
+    rateLimitBucketsDeleted: 0,
     auditLogsArchived: 0,
     archiveLogsExportedAndPurged: 0,
     systemEventsDeleted: 0,
@@ -90,6 +94,16 @@ export async function runDataRetentionMaintenance(): Promise<RetentionReport> {
 
     const lockRes = await client.query(`DELETE FROM distributed_locks WHERE expires_at <= NOW()`);
     report.distributedLocksDeleted = lockRes.rowCount ?? 0;
+
+    const lockoutRes = await client.query(
+      `DELETE FROM auth_lockouts
+       WHERE (locked_until IS NOT NULL AND locked_until <= NOW())
+          OR (locked_until IS NULL AND last_failure_at < NOW() - INTERVAL '1 hour')`
+    );
+    report.authLockoutsDeleted = lockoutRes.rowCount ?? 0;
+
+    const rlRes = await client.query(`DELETE FROM rate_limit_buckets WHERE reset_at <= NOW()`);
+    report.rateLimitBucketsDeleted = rlRes.rowCount ?? 0;
 
     // Step 1: Copy aged hot audit records into cold archive table before deleting from audit_logs
     const moveRes = await client.query(
