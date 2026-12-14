@@ -98,10 +98,36 @@ jobs:
       - name: Verify hardened Docker build
         run: docker build --target runtime -t intune-update-manager:ci .
 
-      - name: Smoke test the built image (must stay up and answer)
+      - name: Smoke test the built image (production mode, TLS PostgreSQL)
         run: |
-          docker run -d --name smoke -p 3000:3000 -e NODE_ENV=development -e INTUNE_DATA_SOURCE=mock intune-update-manager:ci
-          curl -fsS --retry 10 --retry-delay 2 --retry-all-errors http://127.0.0.1:3000/api/health/live || { docker logs smoke; exit 1; }
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/certs" && cd "$RUNNER_TEMP/certs"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=db -addext subjectAltName=DNS:db -keyout server.key -out ca.crt
+          PGPW=$(openssl rand -hex 16)
+          docker network create smoke
+          docker run -d --name db --network smoke -e POSTGRES_PASSWORD="$PGPW" -e POSTGRES_DB=ium \
+            -v "$PWD:/certs:ro" --entrypoint sh postgres:16-alpine -c \
+            'cp /certs/ca.crt /certs/server.key /tmp/ && chown postgres /tmp/ca.crt /tmp/server.key && chmod 600 /tmp/server.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/ca.crt -c ssl_key_file=/tmp/server.key'
+          for i in $(seq 1 30); do docker exec db pg_isready -h 127.0.0.1 && break; sleep 2; done
+          cat > app.env <<EOF
+          DATABASE_URL=postgresql://postgres:${PGPW}@db:5432/ium?sslmode=verify-full
+          NODE_EXTRA_CA_CERTS=/certs/ca.crt
+          INTUNE_DATA_SOURCE=graph
+          ENABLE_DEMO_AUTH=false
+          APP_URL=https://smoke.example.com
+          AZURE_TENANT_ID=11111111-2222-3333-4444-555555555555
+          AZURE_CLIENT_ID=66666666-2222-3333-4444-555555555555
+          AZURE_REDIRECT_URI=https://smoke.example.com/api/auth/entra/callback
+          AZURE_CLIENT_SECRET=$(openssl rand -hex 20)
+          SESSION_SECRET=$(openssl rand -hex 32)
+          BACKUP_ENCRYPTION_KEY=$(openssl rand -hex 32)
+          BREAK_GLASS_PASSPHRASE=$(openssl rand -hex 16)
+          SKIP_RUNTIME_MIGRATIONS=true
+          EOF
+          APP=(--network smoke --env-file app.env -v "$PWD/ca.crt:/certs/ca.crt:ro")
+          docker run --rm "${APP[@]}" intune-update-manager:ci node migrate.mjs --require-db
+          docker run -d --name smoke -p 3000:3000 "${APP[@]}" intune-update-manager:ci
+          curl -fsS --retry 15 --retry-delay 2 --retry-all-errors http://127.0.0.1:3000/api/health/ready || { docker logs smoke; exit 1; }
           sleep 5
           test "$(docker inspect -f '{{.State.Running}}' smoke)" = "true" || { docker logs smoke; exit 1; }
 
