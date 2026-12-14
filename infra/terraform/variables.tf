@@ -128,3 +128,9 @@ variable "alert_webhook_uri" {
   default     = ""
   sensitive   = true
 }
+
+variable "break_glass_passphrase" {
+  description = "Emergency break-glass override passphrase stored in Key Vault (mandatory in production)"
+  type        = string
+  sensitive   = true
+}

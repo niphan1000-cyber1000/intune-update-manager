@@ -64,7 +64,8 @@ npm run build
 npm run build:server
 test -f dist/index.html || { echo "ERROR: dist/index.html missing after build!" >&2; exit 1; }
 test -f server.mjs || { echo "ERROR: server.mjs bundle missing after build!" >&2; exit 1; }
-record_pass "Production Artifacts (Vite SPA + esbuild server.mjs)"
+test -f migrate.mjs || { echo "ERROR: migrate.mjs bundle missing after build!" >&2; exit 1; }
+record_pass "Production Artifacts (Vite SPA + server.mjs + migrate.mjs)"
 
 # ------------------------------------------------------------------------------
 # Gate 6: Terraform IaC Azure Security Gate

@@ -7,7 +7,7 @@ import helmet from 'helmet';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { isProductionEnvironment, validateRuntimeConfiguration } from './server/config/envValidation.ts';
-import { ensureDatabaseSchema } from './server/db/migrate.ts';
+import { ensureDatabaseSchema, verifySchemaUpToDate } from './server/db/migrate.ts';
 import { closePool, isDatabaseConfigured, verifyDatabaseHealth } from './server/db/pool.ts';
 import { DatabaseUnavailableError, repository } from './server/db/repository.ts';
 import {
@@ -273,10 +273,26 @@ async function startServer() {
     console.warn('[Config Warnings]', configValidation.warnings.join(' | '));
   }
 
-  const migrated = await ensureDatabaseSchema({ required: isProduction });
+  const skipRuntimeMigrations = (process.env.SKIP_RUNTIME_MIGRATIONS || '').toLowerCase() === 'true';
+  let schemaReady = false;
+  if (skipRuntimeMigrations) {
+    const schemaCheck = await verifySchemaUpToDate();
+    schemaReady = schemaCheck.ok;
+    if (isProduction && !schemaCheck.ok) {
+      throw new Error(
+        `Production startup aborted: database schema is not ready (${schemaCheck.reason || 'pending migrations'}).`
+      );
+    }
+    if (!schemaCheck.ok) {
+      console.warn('[Schema Check Warning]', schemaCheck.reason || 'Schema verification did not pass.');
+    }
+  } else {
+    schemaReady = await ensureDatabaseSchema({ required: isProduction });
+  }
+
   if (isProduction) {
     const dbHealth = await verifyDatabaseHealth();
-    if (!migrated || !dbHealth.healthy) {
+    if (!schemaReady || !dbHealth.healthy) {
       throw new Error(
         `Production startup aborted: PostgreSQL database health check failed (${dbHealth.error || 'unhealthy'}).`
       );

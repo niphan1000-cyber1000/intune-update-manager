@@ -437,6 +437,49 @@ export async function ensureDatabaseSchema(options?: { required?: boolean; force
   return migrationPromise;
 }
 
+export async function verifySchemaUpToDate(): Promise<{
+  ok: boolean;
+  configured: boolean;
+  pendingCount: number;
+  checksumMismatches: string[];
+  reason?: string;
+}> {
+  const status = await getMigrationStatus();
+  if (!status.configured) {
+    return {
+      ok: false,
+      configured: false,
+      pendingCount: status.pendingCount,
+      checksumMismatches: status.checksumMismatches,
+      reason: 'DATABASE_URL is not configured.',
+    };
+  }
+  if (status.checksumMismatches.length > 0) {
+    return {
+      ok: false,
+      configured: true,
+      pendingCount: status.pendingCount,
+      checksumMismatches: status.checksumMismatches,
+      reason: `Migration checksum mismatch detected: ${status.checksumMismatches.join(', ')}`,
+    };
+  }
+  if (status.pendingCount > 0) {
+    return {
+      ok: false,
+      configured: true,
+      pendingCount: status.pendingCount,
+      checksumMismatches: [],
+      reason: `${status.pendingCount} pending database migration(s) must be applied by the Migration Job before API startup.`,
+    };
+  }
+  return {
+    ok: true,
+    configured: true,
+    pendingCount: 0,
+    checksumMismatches: [],
+  };
+}
+
 const isEntryFile =
   process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
 if (isEntryFile) {
@@ -449,6 +492,18 @@ if (isEntryFile) {
       })
       .catch(async (err) => {
         console.error('Migration status failed:', err instanceof Error ? err.message : err);
+        await closePool();
+        process.exit(1);
+      });
+  } else if (process.argv.includes('--verify-only')) {
+    verifySchemaUpToDate()
+      .then(async (res) => {
+        console.log(JSON.stringify(res, null, 2));
+        await closePool();
+        process.exit(res.ok ? 0 : 1);
+      })
+      .catch(async (err) => {
+        console.error('Schema verification failed:', err instanceof Error ? err.message : err);
         await closePool();
         process.exit(1);
       });

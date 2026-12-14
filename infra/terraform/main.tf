@@ -334,6 +334,15 @@ resource "azurerm_key_vault_secret" "backup_encryption_key" {
   depends_on = [azurerm_private_endpoint.key_vault]
 }
 
+resource "azurerm_key_vault_secret" "break_glass_passphrase" {
+  name         = "break-glass-passphrase"
+  value        = var.break_glass_passphrase
+  key_vault_id = azurerm_key_vault.secrets.id
+  content_type = "text/plain"
+
+  depends_on = [azurerm_private_endpoint.key_vault]
+}
+
 resource "azurerm_container_app_environment" "env" {
   name                           = "cae-intune-um-${var.environment}"
   location                       = azurerm_resource_group.main.location
@@ -383,6 +392,12 @@ resource "azurerm_container_app" "app" {
     identity            = azurerm_user_assigned_identity.app.id
   }
 
+  secret {
+    name                = "break-glass-passphrase"
+    key_vault_secret_id = azurerm_key_vault_secret.break_glass_passphrase.versionless_id
+    identity            = azurerm_user_assigned_identity.app.id
+  }
+
   template {
     min_replicas = var.environment == "production" ? 2 : 0
     max_replicas = 10
@@ -426,6 +441,10 @@ resource "azurerm_container_app" "app" {
         value = "${trimsuffix(var.app_url, "/")}/api/auth/entra/callback"
       }
       env {
+        name  = "SKIP_RUNTIME_MIGRATIONS"
+        value = "true"
+      }
+      env {
         name        = "DATABASE_URL"
         secret_name = "database-url"
       }
@@ -440,6 +459,10 @@ resource "azurerm_container_app" "app" {
       env {
         name        = "BACKUP_ENCRYPTION_KEY"
         secret_name = "backup-encryption-key"
+      }
+      env {
+        name        = "BREAK_GLASS_PASSPHRASE"
+        secret_name = "break-glass-passphrase"
       }
 
       liveness_probe {
@@ -476,6 +499,81 @@ resource "azurerm_container_app" "app" {
     azurerm_role_assignment.app_kv_secrets_user,
     azurerm_role_assignment.app_acr_pull,
     azurerm_role_assignment.app_dr_storage_blob,
+  ]
+}
+
+# R5.3.1: Isolated Azure Container Apps Job for Private VNet PostgreSQL Schema Migrations
+# Runs idempotent versioned migrations inside snet-container-apps using Managed Identity + Key Vault
+# so GitHub-hosted runners never require public PostgreSQL network access and API replicas never race on DDL.
+resource "azurerm_container_app_job" "db_migrate" {
+  name                         = "caj-intune-um-migrate-${var.environment}"
+  location                     = azurerm_resource_group.main.location
+  resource_group_name          = azurerm_resource_group.main.name
+  container_app_environment_id = azurerm_container_app_environment.env.id
+
+  replica_timeout_in_seconds = 600
+  replica_retry_limit        = 2
+
+  manual_trigger_config {
+    parallelism              = 1
+    replica_completion_count = 1
+  }
+
+  identity {
+    type         = "UserAssigned"
+    identity_ids = [azurerm_user_assigned_identity.app.id]
+  }
+
+  registry {
+    server   = azurerm_container_registry.acr.login_server
+    identity = azurerm_user_assigned_identity.app.id
+  }
+
+  secret {
+    name                = "database-url"
+    key_vault_secret_id = azurerm_key_vault_secret.database_url.versionless_id
+    identity            = azurerm_user_assigned_identity.app.id
+  }
+
+  template {
+    container {
+      name    = "db-migrate"
+      image   = var.container_image
+      cpu     = 0.5
+      memory  = "1Gi"
+      command = ["node"]
+      args    = ["migrate.mjs", "--require-db"]
+
+      env {
+        name  = "NODE_ENV"
+        value = "production"
+      }
+      env {
+        name  = "INTUNE_DATA_SOURCE"
+        value = "graph"
+      }
+      env {
+        name  = "DATABASE_SSL"
+        value = "true"
+      }
+      env {
+        name        = "DATABASE_URL"
+        secret_name = "database-url"
+      }
+    }
+  }
+
+  tags = {
+    application = "intune-update-manager"
+    environment = var.environment
+    purpose     = "database-migration"
+  }
+
+  depends_on = [
+    azurerm_role_assignment.app_kv_secrets_user,
+    azurerm_role_assignment.app_acr_pull,
+    azurerm_postgresql_flexible_server_database.app_db,
+    azurerm_key_vault_secret.database_url,
   ]
 }
 

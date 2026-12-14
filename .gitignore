@@ -2,8 +2,10 @@ node_modules/
 build/
 dist/
 server.mjs
+migrate.mjs
 coverage/
 .DS_Store
 *.log
 .env*
 !.env.example
+public/assets/aistudio/

@@ -52,3 +52,8 @@ output "monitor_action_group_id" {
   description = "Azure Monitor Action Group resource ID for operational alert routing"
   value       = azurerm_monitor_action_group.ops.id
 }
+
+output "migration_job_name" {
+  description = "Azure Container Apps Job name for Private VNet PostgreSQL schema migrations"
+  value       = azurerm_container_app_job.db_migrate.name
+}

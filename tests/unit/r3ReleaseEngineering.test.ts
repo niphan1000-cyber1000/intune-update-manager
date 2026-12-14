@@ -68,7 +68,7 @@ describe('R3 Release Engineering Suite (R3.1 – R3.6)', () => {
 
     expect(deployYml).toContain('azure/login@v2');
     expect(deployYml).toContain('id-token: write');
-    expect(deployYml).toContain('npm run db:migrate -- --require-db');
+    expect(deployYml).toContain('az containerapp job start');
     expect(deployYml).toContain('az containerapp update');
     expect(deployYml).toContain('/api/health/ready');
   });

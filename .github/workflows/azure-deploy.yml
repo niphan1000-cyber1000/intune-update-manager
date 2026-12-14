@@ -37,12 +37,8 @@ jobs:
       - name: Install dependencies (Bun lockfile)
         run: bun install --frozen-lockfile
 
-      - name: Pre-deploy verification (lint, tests, security, Terraform gate)
-        run: |
-          npm run lint
-          npm test
-          bash scripts/security-scan.sh --skip-audit
-          bash scripts/terraform-gate.sh infra/terraform
+      - name: Run full production release quality gate
+        run: bash scripts/production-gate.sh --skip-audit
 
       - name: Azure OIDC federated login (passwordless)
         uses: azure/login@v2
@@ -60,14 +56,47 @@ jobs:
           docker build --target runtime -t "${ACR_NAME}.azurecr.io/intune-update-manager:${IMAGE_TAG}" .
           docker push "${ACR_NAME}.azurecr.io/intune-update-manager:${IMAGE_TAG}"
 
-      - name: Apply versioned PostgreSQL schema migrations before traffic shift
+      - name: Execute Private VNet Database Migration Job before traffic shift (R5.3.1)
         env:
-          NODE_ENV: production
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          DATABASE_SSL: 'true'
+          RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          MIGRATION_JOB_NAME: ${{ vars.AZURE_MIGRATION_JOB_NAME }}
+          ACR_NAME: ${{ vars.AZURE_ACR_NAME }}
+          IMAGE_TAG: ${{ github.sha }}
         run: |
-          npm run db:migrate -- --require-db
-          npm run db:migrate:status
+          if [ -z "${MIGRATION_JOB_NAME}" ]; then
+            echo "ERROR: vars.AZURE_MIGRATION_JOB_NAME must be configured (e.g. caj-intune-um-migrate-production)." >&2
+            exit 1
+          fi
+          az containerapp job update \
+            --name "${MIGRATION_JOB_NAME}" \
+            --resource-group "${RESOURCE_GROUP}" \
+            --image "${ACR_NAME}.azurecr.io/intune-update-manager:${IMAGE_TAG}"
+
+          EXECUTION_NAME=$(az containerapp job start \
+            --name "${MIGRATION_JOB_NAME}" \
+            --resource-group "${RESOURCE_GROUP}" \
+            --query name -o tsv)
+          echo "Started VNet migration job execution: ${EXECUTION_NAME}"
+
+          for i in $(seq 1 60); do
+            STATUS=$(az containerapp job execution show \
+              --name "${MIGRATION_JOB_NAME}" \
+              --resource-group "${RESOURCE_GROUP}" \
+              --job-execution-name "${EXECUTION_NAME}" \
+              --query properties.status -o tsv)
+            echo "Migration job status (${i}/60): ${STATUS}"
+            if [ "${STATUS}" = "Succeeded" ]; then
+              echo "PostgreSQL schema migration job succeeded inside Private VNet."
+              exit 0
+            fi
+            if [ "${STATUS}" = "Failed" ] || [ "${STATUS}" = "Stopped" ]; then
+              echo "ERROR: Database migration job failed with status=${STATUS}." >&2
+              exit 1
+            fi
+            sleep 10
+          done
+          echo "ERROR: Timed out waiting for migration job execution ${EXECUTION_NAME}." >&2
+          exit 1
 
       - name: Update Azure Container App revision
         env:

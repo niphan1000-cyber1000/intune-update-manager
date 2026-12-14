@@ -34,6 +34,7 @@ COPY --from=builder /app/package.json ./
 COPY --from=prod-deps /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/server.mjs ./server.mjs
+COPY --from=builder /app/migrate.mjs ./migrate.mjs
 COPY --from=builder /app/server/db/migrations ./server/db/migrations
 
 USER node

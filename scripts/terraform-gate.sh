@@ -51,6 +51,10 @@ else
       ["Storage network rules Deny", /network_rules\s*\{[\s\S]*default_action\s*=\s*"Deny"/],
       ["Private DR backup container", /container_access_type\s*=\s*"private"/],
       ["Monitor Action Group", /resource\s+"azurerm_monitor_action_group"\s+"ops"/],
+      ["Container Apps DB Migration Job", /resource\s+"azurerm_container_app_job"\s+"db_migrate"/],
+      ["Migration Job uses migrate.mjs", /"migrate\.mjs"/],
+      ["API disables runtime DDL race", /SKIP_RUNTIME_MIGRATIONS/],
+      ["Break-Glass Key Vault Secret", /break-glass-passphrase/],
     ];
     for (const [label, re] of checks) {
       if (!re.test(combined)) throw new Error("Missing Terraform baseline rule: " + label);
