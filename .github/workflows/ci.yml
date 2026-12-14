@@ -98,6 +98,13 @@ jobs:
       - name: Verify hardened Docker build
         run: docker build --target runtime -t intune-update-manager:ci .
 
+      - name: Smoke test the built image (must stay up and answer)
+        run: |
+          docker run -d --name smoke -p 3000:3000 -e NODE_ENV=development -e INTUNE_DATA_SOURCE=mock intune-update-manager:ci
+          curl -fsS --retry 10 --retry-delay 2 --retry-all-errors http://127.0.0.1:3000/api/health/live || { docker logs smoke; exit 1; }
+          sleep 5
+          test "$(docker inspect -f '{{.State.Running}}' smoke)" = "true" || { docker logs smoke; exit 1; }
+
       - name: Scan built container image with Trivy
         uses: aquasecurity/trivy-action@v0.36.0
         with:

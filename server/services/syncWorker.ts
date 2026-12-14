@@ -969,7 +969,7 @@ export async function runGraphSync(
       let mapping = aadIdLower ? azureDeviceToGroupMapping.get(aadIdLower) : undefined;
       if (!mapping && allDevicesFallbackRing) {
         mapping = {
-          deploymentGroupId: syncedGroups[0]?.id || '',
+          deploymentGroupId: '',
           deploymentGroup: allDevicesFallbackRing.deploymentGroup,
           entraGroupId: 'all-devices',
           ringName: allDevicesFallbackRing.name,
