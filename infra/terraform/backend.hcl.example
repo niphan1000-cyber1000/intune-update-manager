@@ -1,0 +1,13 @@
+# Example Partial Backend Configuration for R5.3.2 Azure Remote State
+# Usage:
+#   cp backend.hcl.example backend.hcl
+#   # Fill in values from infra/terraform/bootstrap outputs
+#   terraform init -backend-config=backend.hcl
+#
+# Never commit backend.hcl, *.tfstate, *.tfplan, or *.tfvars files to Git.
+
+resource_group_name  = "rg-intune-um-tfstate"
+storage_account_name = "stintuneumtfstate0001"
+container_name       = "tfstate"
+key                  = "intune-update-manager.production.tfstate"
+use_azuread_auth     = true

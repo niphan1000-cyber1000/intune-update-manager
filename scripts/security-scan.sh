@@ -27,21 +27,29 @@ if grep -rnE "dangerouslySetInnerHTML|\.innerHTML\s*=|\beval\s*\(|new Function\s
   exit 1
 fi
 
-echo "[Security Scan] 4/5 Verifying hardened non-root Dockerfile runtime..."
+echo "[Security Scan] 4/6 Verifying hardened non-root Dockerfile runtime..."
 if ! grep -qE "^USER node" Dockerfile; then
   echo "ERROR: Dockerfile must enforce non-root USER node!" >&2
   exit 1
 fi
 
+echo "[Security Scan] 5/6 Ensuring no Terraform state, plan, tfvars, or backend.hcl files are committed..."
+TF_FORBIDDEN=$(find infra -path "*/.terraform/*" -prune -o \( -name "*.tfstate" -o -name "*.tfstate.*" -o -name "*.tfplan" -o -name "backend.hcl" -o \( -name "*.tfvars" ! -name "*.tfvars.example" \) \) -print 2>/dev/null || true)
+if [[ -n "${TF_FORBIDDEN}" ]]; then
+  echo "ERROR: Forbidden Terraform state/secret artifacts detected in repository:" >&2
+  echo "${TF_FORBIDDEN}" >&2
+  exit 1
+fi
+
 if [[ "${SKIP_AUDIT}" != "true" ]]; then
-  echo "[Security Scan] 5/5 Running dependency vulnerability audit (high/critical)..."
+  echo "[Security Scan] 6/6 Running dependency vulnerability audit (high/critical)..."
   if command -v bun >/dev/null 2>&1; then
     bun audit --audit-level=high
   else
     npm audit --audit-level=high
   fi
 else
-  echo "[Security Scan] 5/5 Dependency audit skipped via --skip-audit."
+  echo "[Security Scan] 6/6 Dependency audit skipped via --skip-audit."
 fi
 
 echo "[Security Scan] All security checks passed."

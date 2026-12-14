@@ -9,3 +9,10 @@ coverage/
 .env*
 !.env.example
 public/assets/aistudio/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+!*.tfvars.example
+.terraform/
+backend.hcl

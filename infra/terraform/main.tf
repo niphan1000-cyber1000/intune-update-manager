@@ -6,6 +6,13 @@ terraform {
       version = "~> 4.0"
     }
   }
+
+  # R5.3.2: Remote State stored in Azure Storage with native Blob Lease locking,
+  # versioning, soft-delete recovery, and Entra ID RBAC authentication (no static storage keys).
+  # Supply target coordinates at init via: terraform init -backend-config=backend.hcl
+  backend "azurerm" {
+    use_azuread_auth = true
+  }
 }
 
 provider "azurerm" {

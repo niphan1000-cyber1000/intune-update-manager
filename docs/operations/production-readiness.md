@@ -158,3 +158,18 @@ When Azure Container Apps issues a `SIGTERM`:
   - Emergency break-glass approval requires a dedicated passphrase (`DEMO_ADMIN_PASSCODE` in staging, Key Vault secret in prod), justification, and dispatches a high-priority operational alert.
 - **Export Sanitization:**
   - All CSV and Excel exports are sanitized against formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`, `|`, `%`).
+
+---
+
+## 8. Terraform Remote State Backend & Secret Governance (R5.3.2)
+
+1. **Bootstrap State Storage (`infra/terraform/bootstrap`):**
+   - Stores Terraform state in a dedicated geo-redundant Azure Storage Account (`GRS`) with `https_traffic_only_enabled = true`, `infrastructure_encryption_enabled = true`, `shared_access_key_enabled = false`, and `network_rules { default_action = "Deny" }`.
+   - Blob versioning (`versioning_enabled = true`) and 30-day blob/container soft-delete retention (`delete_retention_policy`, `container_delete_retention_policy`) enable point-in-time state recovery without losing lease history.
+2. **RBAC & Locking:**
+   - Main deployment (`infra/terraform/main.tf`) configures `backend "azurerm"` with `use_azuread_auth = true` and native Azure Blob Lease locking.
+   - Access is granted strictly via Entra ID RBAC (`Storage Blob Data Contributor`) to authorized CI/CD OIDC principals and platform engineers; static storage keys are disabled.
+3. **Secret & State Hygiene:**
+   - `sensitive = true` in Terraform variables/outputs only masks CLI stdout — secrets still exist inside state JSON. Never commit `*.tfstate`, `*.tfstate.*`, `*.tfplan`, `*.tfvars`, or `backend.hcl` (enforced by `.gitignore` and `scripts/security-scan.sh`).
+   - Initialize remote state via `terraform init -backend-config=backend.hcl` (seeded from `infra/terraform/backend.hcl.example`) and rotate any Key Vault secret externally if state access is ever broadened.
+
