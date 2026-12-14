@@ -535,7 +535,8 @@ async function probeDeployOnGraphReadOnly(cr: PolicyChangeRequest): Promise<{
     if (cr.graphPolicyId) {
       try {
         const dep = await graphClient.request<{ id?: string }>(
-          `/admin/windows/updates/deployments/${encodeURIComponent(cr.graphPolicyId)}`
+          `/admin/windows/updates/deployments/${encodeURIComponent(cr.graphPolicyId)}`,
+          { apiVersion: 'beta' }
         );
         if (dep?.id === cr.graphPolicyId) {
           return {

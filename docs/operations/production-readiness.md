@@ -50,7 +50,7 @@ This enforces the following 8 Quality Gates:
 |---|---|---|---|
 | **1** | Static SAST & Secret Scan | Zero committed private keys, zero `VITE_` private leaks, zero `dangerouslySetInnerHTML`/`eval` | Pipeline aborted immediately |
 | **2** | TypeScript Strict Compile | `tsc --noEmit` returns exit code 0 | Pipeline aborted |
-| **3** | Automated Regression Suite | 71+ Unit, Integration, and E2E Vitest tests pass with 0 failures | Pipeline aborted |
+| **3** | Automated Regression Suite | 100+ Unit, Integration, and E2E Vitest tests pass with 0 failures | Pipeline aborted |
 | **4** | High-Concurrency SLA Benchmark | 300 requests across 20 concurrent connections: p95 < 500ms, 0% error rate | Pipeline aborted |
 | **5** | Production Artifact Build | Vite SPA (`dist/index.html`) + esbuild server bundle (`server.mjs`) compiled | Pipeline aborted |
 | **6** | Terraform Azure IaC Gate | HCL validation, Private Endpoints, Key Vault RBAC, storage deny ACLs | Pipeline aborted |
@@ -211,3 +211,25 @@ When Azure Container Apps issues a `SIGTERM`:
 3. **Automatic Retention Hygiene (`server/db/maintenance.ts`):**
    - `runDataRetentionMaintenance()` prunes expired `auth_lockouts` rows (`locked_until <= NOW()` or stale unlocked windows) and expired `rate_limit_buckets` rows (`reset_at <= NOW()`) atomically alongside session and OIDC state cleanup.
 
+---
+
+## 12. Security Audit Remediation, Graph Beta Isolation & Staging Prerequisites
+
+1. **Identity Governance & RBAC Hardening (`server/services/entraAuth.ts`, `server/routes/api.ts`):**
+   - `syncEntraDirectoryRolesFromGraph()` queries `/groups/{id}/transitiveMembers/microsoft.graph.user` so nested security groups resolve accurately.
+   - When both `ENTRA_ADMIN_GROUP_ID` and `ENTRA_OPERATOR_GROUP_ID` are fetched cleanly without pagination truncation, accounts previously synced via Entra (`Entra Graph Sync` / `Entra OIDC`) that are removed from both groups are demoted to `Compliance Auditor` and all active sessions are revoked immediately.
+   - Setting `ENTRA_ALLOWED_GROUP_ID` restricts Entra OIDC sign-in exclusively to authorized security group members (or users with explicit App Role assignments), avoiding tenant-wide login exposure.
+   - `AZURE_TENANT_ID` is standardized as a Tenant GUID everywhere so OIDC `tid` verification and Graph token acquisition never disagree.
+   - `GET /api/admin/rbac` enforces `requireRole(['Global Update Administrator'])`.
+2. **Mandatory PostgreSQL TLS (`server/config/envValidation.ts`, `server/db/pool.ts`):**
+   - `DATABASE_SSL_ALLOW_INSECURE_LOCAL=true`, `DATABASE_SSL_REJECT_UNAUTHORIZED=false`, and insecure `sslmode` values (`disable`, `allow`, `prefer`) are strictly rejected in production (`NODE_ENV=production`).
+   - `pg.Pool` enforces `rejectUnauthorized: true` (and optional `DATABASE_SSL_CA` / `DATABASE_SSL_CA_PATH` certificate pinning) in production and whenever `sslmode=require|verify-ca|verify-full` or `DATABASE_SSL=true`.
+3. **Graph v1.0 vs. Beta Isolation & WUfB Catalog Targeting (`graphClient.ts`, `graphDeployer.ts`, ADR-0006):**
+   - Core Intune/Entra calls stay on `/v1.0`; WUfB Deployment Service endpoints route strictly through `/beta` and require explicit `ENABLE_WUFB_DS_BETA=true` opt-in in production.
+   - WUfB Feature/Quality deployments resolve a verified catalog entry ID (`/beta/admin/windows/updates/catalog/entries` or explicit `catalogEntryId`) and assign Entra device audiences via `/audience/updateAudienceById` with compensating cleanup on failure.
+4. **Private Key Scanner Fix (`scripts/security-scan.sh`):**
+   - Uses `grep -rnE -- "-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----"` without suppressing stderr so GNU `grep` option parsing cannot mask leaked key material.
+5. **Pre-Go-Live Staging Verification & Self-Hosted Runner Prerequisites:**
+   - **Self-Hosted VNet CI Runner:** Before running `.github/workflows/azure-deploy.yml`, register a hardened VNet-integrated Linux runner in `snet-ci-runner` (patched OS, Docker Engine, Azure CLI, OIDC federated credentials only, no static PATs/SP secrets).
+   - **WAF / Edge Cutover:** Before internet-facing production cutover, place Azure Front Door Premium WAF (or Application Gateway WAF) in front of the Container Apps Environment and switch `internal_only_ingress = true`.
+   - **Live Staging Drills Required Before Customer Tenant Sign-Off:** Run `terraform plan` + `terraform apply` in Staging, verify Private DNS resolution (`privatelink.azurecr.io`, `privatelink.postgres.database.azure.com`, `privatelink.vaultcore.azure.net`), verify `caj-intune-um-migrate-*` execution, verify live Entra/Graph integration against a dedicated test tenant, and execute an end-to-end PostgreSQL backup + `scripts/dr-restore.sh` + `npm run dr:verify` drill.

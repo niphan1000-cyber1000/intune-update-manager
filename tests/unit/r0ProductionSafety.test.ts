@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { validateRuntimeConfiguration } from '../../server/config/envValidation.ts';
 import { ensureDatabaseSchema } from '../../server/db/migrate.ts';
+import { resolvePostgresSslConfig } from '../../server/db/pool.ts';
 import { DatabaseUnavailableError, repository } from '../../server/db/repository.ts';
 import { getGraphIntegrationStatus } from '../../server/services/graphAdapter.ts';
 import {
@@ -43,9 +44,13 @@ describe('R0 Production Safety & Fail-Closed Guardrails', () => {
       { INTUNE_DATA_SOURCE: 'mock' },
       { DATABASE_URL: '' },
       { DATABASE_URL: 'postgresql://user:pass@pg.azure.com:5432/db' }, // missing sslmode
+      { DATABASE_URL: 'postgresql://user:pass@pg.azure.com:5432/db', DATABASE_SSL_ALLOW_INSECURE_LOCAL: 'true' },
+      { DATABASE_SSL_REJECT_UNAUTHORIZED: 'false' },
+      { DATABASE_URL: 'postgresql://user:pass@pg.azure.com:5432/db?sslmode=disable' },
       { APP_URL: 'http://intune-um.contoso.com' },
       { APP_URL: 'https://localhost:3000' },
       { AZURE_TENANT_ID: 'not-a-tenant' },
+      { AZURE_TENANT_ID: 'contoso.onmicrosoft.com' }, // must standardize on Tenant GUID
       { AZURE_CLIENT_ID: 'invalid-guid' },
       { AZURE_REDIRECT_URI: 'https://other-origin.example.com/api/auth/entra/callback' },
     ];
@@ -55,6 +60,29 @@ describe('R0 Production Safety & Fail-Closed Guardrails', () => {
       expect(res.valid).toBe(false);
       expect(res.errors.length).toBeGreaterThan(0);
     }
+
+    // PostgreSQL pool SSL resolver must forbid insecure overrides in production and enforce verify-full cert checking
+    expect(() =>
+      resolvePostgresSslConfig('postgresql://u:p@pg.azure.com:5432/db', {
+        NODE_ENV: 'production',
+        DATABASE_SSL_ALLOW_INSECURE_LOCAL: 'true',
+      })
+    ).toThrow(/DATABASE_SSL_ALLOW_INSECURE_LOCAL/);
+
+    expect(() =>
+      resolvePostgresSslConfig('postgresql://u:p@pg.azure.com:5432/db?sslmode=disable', {
+        NODE_ENV: 'production',
+      })
+    ).toThrow(/sslmode=disable/);
+
+    const prodSsl = resolvePostgresSslConfig('postgresql://u:p@pg.azure.com:5432/db?sslmode=verify-full', {
+      NODE_ENV: 'production',
+      DATABASE_SSL_CA: '-----BEGIN CERTIFICATE-----\\nTEST\\n-----END CERTIFICATE-----',
+    });
+    expect(prodSsl).toMatchObject({
+      rejectUnauthorized: true,
+      ca: '-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----',
+    });
   });
 
   it('reports graph-disconnected (never mock-demo) and fails sync when Entra creds are missing in graph/production mode', async () => {

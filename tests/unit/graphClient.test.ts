@@ -206,6 +206,14 @@ describe('Microsoft Graph Client, Sync Worker & Entra OIDC Controls', () => {
       expect(job.policiesSynced).toBe(1);
       expect(job.deltaTokenSaved).toBe(true);
 
+      const requestedUrls = syncFetchMock.mock.calls.map((c) => String(c[0]));
+      expect(
+        requestedUrls.some((u) => u.startsWith('https://graph.microsoft.com/v1.0/deviceManagement/'))
+      ).toBe(true);
+      expect(
+        requestedUrls.some((u) => u.startsWith('https://graph.microsoft.com/beta/admin/windows/updates/deployments'))
+      ).toBe(true);
+
       const syncedDevices = await repository.listDevices();
       expect(syncedDevices).toHaveLength(1);
       expect(syncedDevices[0].deviceName).toBe('LIVE-PC-01');
@@ -213,6 +221,127 @@ describe('Microsoft Graph Client, Sync Worker & Entra OIDC Controls', () => {
       await repository.setSyncDeltaLink('managedDevices', null);
       mockStore.devices = snapshotDevices;
       mockStore.updateRings = snapshotRings;
+      delete process.env.INTUNE_DATA_SOURCE;
+      delete process.env.AZURE_TENANT_ID;
+      delete process.env.AZURE_CLIENT_ID;
+      delete process.env.AZURE_CLIENT_SECRET;
+    }
+  });
+
+  it('isolates Graph Beta URLs per request and validates WUfB catalog + audience targeting before deploy', async () => {
+    process.env.MICROSOFT_GRAPH_BASE_URL = 'https://graph.microsoft.us/v1.0';
+    expect(graphClient.getBaseUrl()).toBe('https://graph.microsoft.us/v1.0');
+    expect(graphClient.getBetaBaseUrl()).toBe('https://graph.microsoft.us/beta');
+    delete process.env.MICROSOFT_GRAPH_BASE_URL;
+
+    process.env.NODE_ENV = 'production';
+    delete process.env.ENABLE_WUFB_DS_BETA;
+    expect(graphClient.isWufbBetaEnabled()).toBe(false);
+    process.env.ENABLE_WUFB_DS_BETA = 'true';
+    expect(graphClient.isWufbBetaEnabled()).toBe(true);
+    process.env.NODE_ENV = 'test';
+
+    process.env.INTUNE_DATA_SOURCE = 'graph';
+    process.env.AZURE_TENANT_ID = '11111111-1111-1111-1111-111111111111';
+    process.env.AZURE_CLIENT_ID = '22222222-2222-2222-2222-222222222222';
+    process.env.AZURE_CLIENT_SECRET = 'dummy-secret-for-unit-test';
+
+    const { executePolicyChangeOnGraph } = await import('../../server/services/graphDeployer.ts');
+
+    const calledEndpoints: Array<{ url: string; method: string; body?: string }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        calledEndpoints.push({
+          url,
+          method: init?.method || 'GET',
+          body: typeof init?.body === 'string' ? init.body : undefined,
+        });
+        if (url.includes('login.microsoftonline.com')) {
+          return new Response(JSON.stringify({ access_token: 'tok-wufb', expires_in: 3600 }), { status: 200 });
+        }
+        if (url.includes('/beta/admin/windows/updates/catalog/entries')) {
+          return new Response(
+            JSON.stringify({
+              value: [
+                {
+                  '@odata.type': '#microsoft.graph.windowsUpdates.featureUpdateCatalogEntry',
+                  id: 'cat-entry-24h2-prod',
+                  displayName: 'Windows 11, version 24H2',
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/v1.0/groups/grp-pilot-entra/transitiveMembers/microsoft.graph.device')) {
+          return new Response(
+            JSON.stringify({ value: [{ id: 'obj-1', deviceId: 'aad-dev-111' }] }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith('/beta/admin/windows/updates/deployments') && init?.method === 'POST') {
+          return new Response(JSON.stringify({ id: 'wufb-dep-9001' }), { status: 201 });
+        }
+        if (url.includes('/beta/admin/windows/updates/deployments/wufb-dep-9001/audience/updateAudienceById')) {
+          return new Response(null, { status: 204 });
+        }
+        if (url.endsWith('/beta/admin/windows/updates/deployments/wufb-dep-9001')) {
+          return new Response(
+            JSON.stringify({ id: 'wufb-dep-9001', content: { catalogEntry: { id: 'cat-entry-24h2-prod' } } }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ value: [] }), { status: 200 });
+      })
+    );
+
+    try {
+      const res = await executePolicyChangeOnGraph(
+        {
+          id: 'cr-feat-beta-1',
+          title: 'Deploy 24H2 to Pilot',
+          changeType: 'Create Feature Policy',
+          targetPolicyName: 'Win11 24H2 Feature Rollout',
+          payload: {
+            targetVersion: '24H2',
+            assignedGroupId: 'grp-pilot-entra',
+          },
+          impact: {
+            targetGroup: 'Pilot',
+            affectedDevicesCount: 1,
+            apiPlane: 'WUfB Deployment Service (Graph)',
+            conflictDetected: false,
+          },
+          status: 'Approved',
+          requestedByEmail: 'op@contoso.com',
+          requestedByName: 'Operator',
+          requestedAt: new Date().toISOString(),
+        },
+        'op@contoso.com',
+        undefined,
+        false
+      );
+
+      expect(res.executedOnGraph).toBe(true);
+      expect(res.graphPolicyId).toBe('wufb-dep-9001');
+
+      const postDep = calledEndpoints.find(
+        (c) => c.url.endsWith('/beta/admin/windows/updates/deployments') && c.method === 'POST'
+      );
+      expect(postDep).toBeDefined();
+      const parsedBody = JSON.parse(postDep!.body!);
+      expect(parsedBody.content.catalogEntry.id).toBe('cat-entry-24h2-prod');
+
+      const audCall = calledEndpoints.find((c) =>
+        c.url.includes('/beta/admin/windows/updates/deployments/wufb-dep-9001/audience/updateAudienceById')
+      );
+      expect(audCall).toBeDefined();
+      expect(JSON.parse(audCall!.body!).addMembers).toEqual(['aad-dev-111']);
+    } finally {
+      process.env.NODE_ENV = 'test';
+      delete process.env.ENABLE_WUFB_DS_BETA;
       delete process.env.INTUNE_DATA_SOURCE;
       delete process.env.AZURE_TENANT_ID;
       delete process.env.AZURE_CLIENT_ID;

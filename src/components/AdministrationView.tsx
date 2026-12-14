@@ -77,13 +77,13 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
     const [statusRes, bootstrapRes, rbacRes, logsRes, integrityRes] = await Promise.all([
       apiClient.getSystemStatus(),
       apiClient.getAdminBootstrapStatus(),
-      apiClient.getRbacMembers(),
+      isGlobalAdmin ? apiClient.getRbacMembers().catch(() => null) : Promise.resolve(null),
       apiClient.getAuditLogs({ search: auditSearch, result: auditResultFilter }),
       canVerifyAuditIntegrity ? apiClient.getAuditIntegrity().catch(() => null) : Promise.resolve(null),
     ]);
     setSysStatus(statusRes);
     setBootstrap(bootstrapRes);
-    setMembers(rbacRes.members);
+    setMembers(rbacRes ? rbacRes.members : []);
     setAuditLogs(logsRes.logs);
     if (integrityRes) {
       setAuditIntegrity(integrityRes.integrity);
@@ -93,7 +93,7 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
 
   useEffect(() => {
     loadAll();
-  }, []);
+  }, [sessionUser.role]);
 
   useEffect(() => {
     apiClient
@@ -566,6 +566,11 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
               </div>
             </div>
             <div className="overflow-x-auto">
+              {!isGlobalAdmin ? (
+                <div className="px-5 py-6 text-xs text-slate-600 dark:text-slate-400">
+                  RBAC directory enumeration is restricted to <span className="font-semibold">Global Update Administrator</span> sessions. Your current role is <span className="font-semibold">{sessionUser.role}</span>.
+                </div>
+              ) : (
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-slate-600 dark:text-slate-400 font-medium">
@@ -628,6 +633,7 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
                   })}
                 </tbody>
               </table>
+              )}
             </div>
           </div>
         </div>

@@ -2669,10 +2669,15 @@ apiRouter.get('/audit-logs', requireAuth, async (req: AuthenticatedRequest, res:
    ADMINISTRATION / RBAC
    =========================== */
 
-apiRouter.get('/admin/rbac', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
-  const [members, meta] = await Promise.all([repository.listRbacMembers(), buildMeta()]);
-  res.json({ members, meta });
-});
+apiRouter.get(
+  '/admin/rbac',
+  requireAuth,
+  requireRole(['Global Update Administrator']),
+  async (_req: AuthenticatedRequest, res: Response) => {
+    const [members, meta] = await Promise.all([repository.listRbacMembers(), buildMeta()]);
+    res.json({ members, meta });
+  }
+);
 
 apiRouter.patch(
   '/admin/rbac/:memberId',
@@ -2778,7 +2783,7 @@ apiRouter.post(
       result: 'Success',
       details: syncResult.skippedReason
         ? `Skipped: ${syncResult.skippedReason}`
-        : `Synced ${syncResult.syncedCount} principals, updated ${syncResult.roleUpdates} roles, revoked ${syncResult.revokedSessions} stale sessions.`,
+        : `Synced ${syncResult.syncedCount} principals, updated ${syncResult.roleUpdates} roles (${syncResult.demotedCount} demoted on group removal), revoked ${syncResult.revokedSessions} stale sessions.`,
     });
     res.json({
       syncResult,

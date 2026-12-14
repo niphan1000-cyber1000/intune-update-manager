@@ -1,15 +1,19 @@
+import { isProductionEnvironment } from '../config/envValidation.ts';
 import type { GraphConnectionHealth, GraphTelemetryMetrics } from '../types.ts';
 
 /**
  * Resilient Microsoft Graph API Client (R4.3 Hardened)
  * Implements:
  * - Single-flight Server-side Token Cache with expiry skew protection & 401 refresh retry
+ * - Explicit v1.0 vs Beta API plane routing (Intune/Entra v1.0; WUfB DS isolated to Beta)
  * - @odata.nextLink pagination with explicit truncation reporting
  * - HTTP 429 Retry-After (seconds + RFC 7231 HTTP-date) & 5xx exponential backoff with jitter
  * - Request timeouts (AbortController)
  * - Circuit Breaker (CLOSED / OPEN / HALF_OPEN with single-flight probe guard)
  * - Operational Graph telemetry counters
  */
+
+const TENANT_GUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 interface CachedToken {
   accessToken: string;
@@ -22,6 +26,7 @@ export interface GraphRequestOptions {
   timeoutMs?: number;
   maxRetries?: number;
   maxPages?: number;
+  apiVersion?: 'v1.0' | 'beta';
 }
 
 export class GraphApiError extends Error {
@@ -118,6 +123,21 @@ class MicrosoftGraphClient {
     return configured.replace(/\/$/, '');
   }
 
+  getBetaBaseUrl(): string {
+    const explicitBeta = process.env.MICROSOFT_GRAPH_BETA_BASE_URL?.trim();
+    if (explicitBeta && isAllowedMicrosoftGraphUrl(explicitBeta)) {
+      return explicitBeta.replace(/\/$/, '');
+    }
+    return this.getBaseUrl().replace(/\/(v1\.0|beta)$/i, '') + '/beta';
+  }
+
+  isWufbBetaEnabled(): boolean {
+    const raw = process.env.ENABLE_WUFB_DS_BETA?.trim().toLowerCase();
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+    return !isProductionEnvironment();
+  }
+
   isEntraConfigured(): boolean {
     const tenantId = process.env.AZURE_TENANT_ID?.trim();
     const clientId = process.env.AZURE_CLIENT_ID?.trim();
@@ -133,8 +153,8 @@ class MicrosoftGraphClient {
     if (!tenantId || !clientId || !clientSecret) {
       throw new GraphApiError('Microsoft Entra ID credentials are not configured on the server.', 503);
     }
-    if (!/^[a-zA-Z0-9.-]{6,128}$/.test(tenantId)) {
-      throw new GraphApiError('Invalid AZURE_TENANT_ID format.', 400);
+    if (!TENANT_GUID_REGEX.test(tenantId)) {
+      throw new GraphApiError('AZURE_TENANT_ID must be a valid Entra ID Tenant GUID.', 400);
     }
 
     const tokenUrl = new URL(`https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`);
@@ -253,9 +273,10 @@ class MicrosoftGraphClient {
   async request<T = unknown>(pathOrUrl: string, options: GraphRequestOptions = {}): Promise<T> {
     const claimedHalfOpenProbe = this.assertCircuitAllowsCall();
 
+    const baseUrl = options.apiVersion === 'beta' ? this.getBetaBaseUrl() : this.getBaseUrl();
     const targetUrl = pathOrUrl.startsWith('https://')
       ? pathOrUrl
-      : `${this.getBaseUrl()}${pathOrUrl.startsWith('/') ? '' : '/'}${pathOrUrl}`;
+      : `${baseUrl}${pathOrUrl.startsWith('/') ? '' : '/'}${pathOrUrl}`;
 
     if (!isAllowedMicrosoftGraphUrl(targetUrl)) {
       if (claimedHalfOpenProbe) this.halfOpenProbeInFlight = false;
@@ -370,14 +391,15 @@ class MicrosoftGraphClient {
 
   async fetchAllPages<T>(
     path: string,
-    maxPages = 25
+    maxPages = 25,
+    options: GraphRequestOptions = {}
   ): Promise<{ items: T[]; pagesFetched: number; truncated: boolean; nextLink: string | null }> {
     const items: T[] = [];
     let nextUrl: string | undefined = path;
     let pagesFetched = 0;
 
     while (nextUrl && pagesFetched < maxPages) {
-      const page: { value?: T[]; '@odata.nextLink'?: string } = await this.request(nextUrl);
+      const page: { value?: T[]; '@odata.nextLink'?: string } = await this.request(nextUrl, options);
       if (Array.isArray(page.value)) {
         items.push(...page.value);
       }
@@ -407,7 +429,8 @@ class MicrosoftGraphClient {
 
   async fetchDeltaPages<T extends { id?: string; '@removed'?: unknown }>(
     initialOrDeltaPath: string,
-    maxPages = 25
+    maxPages = 25,
+    options: GraphRequestOptions = {}
   ): Promise<{
     items: T[];
     removedIds: string[];
@@ -427,7 +450,7 @@ class MicrosoftGraphClient {
         value?: T[];
         '@odata.nextLink'?: string;
         '@odata.deltaLink'?: string;
-      } = await this.request(nextUrl);
+      } = await this.request(nextUrl, options);
 
       if (Array.isArray(page.value)) {
         for (const entry of page.value) {

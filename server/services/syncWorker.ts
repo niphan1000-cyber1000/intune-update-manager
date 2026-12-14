@@ -853,16 +853,22 @@ export async function runGraphSync(
     const syncedDriverPolicies: DriverUpdatePolicy[] = [];
     const groupTargetVersionMap = new Map<string, string>();
 
-    try {
-      const wufbDeps = await graphClient.fetchAllPages<RawGraphWufbDeployment>(
-        '/admin/windows/updates/deployments',
-        10
+    if (!graphClient.isWufbBetaEnabled()) {
+      warnings.push(
+        'WUfB Deployment Service sync skipped (set ENABLE_WUFB_DS_BETA=true to enable Graph /beta WUfB DS endpoints).'
       );
-      totalPages += wufbDeps.pagesFetched;
-      if (wufbDeps.truncated) {
-        anyTruncated = true;
-        warnings.push('WUfB deployments pagination reached page cap.');
-      }
+    } else {
+      try {
+        const wufbDeps = await graphClient.fetchAllPages<RawGraphWufbDeployment>(
+          '/admin/windows/updates/deployments',
+          10,
+          { apiVersion: 'beta' }
+        );
+        totalPages += wufbDeps.pagesFetched;
+        if (wufbDeps.truncated) {
+          anyTruncated = true;
+          warnings.push('WUfB deployments pagination reached page cap.');
+        }
       for (const dep of wufbDeps.items) {
         const entry = dep.content?.applicableContent?.[0]?.catalogEntry;
         const catalogType = entry?.['@odata.type'] || '';
@@ -912,10 +918,11 @@ export async function runGraphSync(
         }
       }
 
-      // R1.7: Read-only sync of WUfB driver/update policies
+      // R1.7: Read-only sync of WUfB driver/update policies (Graph /beta)
       const updatePolicies = await graphClient.fetchAllPages<RawGraphUpdatePolicy>(
         '/admin/windows/updates/updatePolicies',
-        5
+        5,
+        { apiVersion: 'beta' }
       );
       totalPages += updatePolicies.pagesFetched;
       if (updatePolicies.truncated) {
@@ -940,14 +947,15 @@ export async function runGraphSync(
           lastModified: up.createdDateTime || new Date().toISOString(),
         });
       }
-    } catch (wufbErr) {
-      warnings.push('WUfB Deployment Service endpoint unavailable or unpermitted; core Intune sync completed.');
-      await repository.recordSystemEvent(
-        'warning',
-        'wufb-ds-sync',
-        'WUfB Deployment Service endpoint unavailable or unpermitted; core Intune device & ring sync succeeded.',
-        { error: wufbErr instanceof Error ? wufbErr.message : String(wufbErr) }
-      );
+      } catch (wufbErr) {
+        warnings.push('WUfB Deployment Service endpoint unavailable or unpermitted; core Intune sync completed.');
+        await repository.recordSystemEvent(
+          'warning',
+          'wufb-ds-sync',
+          'WUfB Deployment Service endpoint unavailable or unpermitted; core Intune device & ring sync succeeded.',
+          { error: wufbErr instanceof Error ? wufbErr.message : String(wufbErr) }
+        );
+      }
     }
 
     // Deduplicate and normalize Intune Windows devices with real Entra group + target version resolution

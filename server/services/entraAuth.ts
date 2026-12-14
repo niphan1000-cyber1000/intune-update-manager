@@ -10,6 +10,8 @@ import { graphClient } from './graphClient.ts';
  * so auth flows survive horizontally scaled backend instances.
  */
 
+const TENANT_GUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function toBase64Url(buf: Buffer): string {
   return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
@@ -32,8 +34,8 @@ export async function createEntraAuthorizeUrl(): Promise<string> {
   if (!tenantId || !clientId) {
     throw new Error('Entra ID OIDC client configuration is incomplete.');
   }
-  if (!/^[a-zA-Z0-9.-]{6,128}$/.test(tenantId)) {
-    throw new Error('Invalid AZURE_TENANT_ID.');
+  if (!TENANT_GUID_REGEX.test(tenantId)) {
+    throw new Error('Invalid AZURE_TENANT_ID: must be a valid Entra ID Tenant GUID.');
   }
 
   const state = toBase64Url(crypto.randomBytes(24));
@@ -64,18 +66,56 @@ export function mapEntraClaimsToRole(roles?: unknown, groups?: unknown): AdminRo
   if (
     roleList.includes('GlobalUpdateAdmin') ||
     roleList.includes('Global Update Administrator') ||
-    (process.env.ENTRA_ADMIN_GROUP_ID && groupList.includes(process.env.ENTRA_ADMIN_GROUP_ID))
+    (process.env.ENTRA_ADMIN_GROUP_ID && groupList.includes(process.env.ENTRA_ADMIN_GROUP_ID.trim()))
   ) {
     return 'Global Update Administrator';
   }
   if (
     roleList.includes('IntunePolicyOperator') ||
     roleList.includes('Intune Policy Operator') ||
-    (process.env.ENTRA_OPERATOR_GROUP_ID && groupList.includes(process.env.ENTRA_OPERATOR_GROUP_ID))
+    (process.env.ENTRA_OPERATOR_GROUP_ID && groupList.includes(process.env.ENTRA_OPERATOR_GROUP_ID.trim()))
   ) {
     return 'Intune Policy Operator';
   }
   return 'Compliance Auditor';
+}
+
+export function isEntraClaimsAuthorizedForApp(
+  roles?: unknown,
+  groups?: unknown,
+  resolvedGroupIds?: string[]
+): boolean {
+  const allowedGroupId = process.env.ENTRA_ALLOWED_GROUP_ID?.trim();
+  if (!allowedGroupId) {
+    return true;
+  }
+
+  const roleList = Array.isArray(roles) ? roles.map((r) => String(r)) : [];
+  const explicitAppRoles = new Set([
+    'GlobalUpdateAdmin',
+    'Global Update Administrator',
+    'IntunePolicyOperator',
+    'Intune Policy Operator',
+    'ComplianceAuditor',
+    'Compliance Auditor',
+  ]);
+  if (roleList.some((r) => explicitAppRoles.has(r))) {
+    return true;
+  }
+
+  const candidateGroups = new Set<string>([
+    ...(Array.isArray(groups) ? groups.map((g) => String(g).trim()) : []),
+    ...(resolvedGroupIds ?? []).map((g) => g.trim()),
+  ]);
+
+  const adminGroupId = process.env.ENTRA_ADMIN_GROUP_ID?.trim();
+  const operatorGroupId = process.env.ENTRA_OPERATOR_GROUP_ID?.trim();
+
+  return (
+    candidateGroups.has(allowedGroupId) ||
+    Boolean(adminGroupId && candidateGroups.has(adminGroupId)) ||
+    Boolean(operatorGroupId && candidateGroups.has(operatorGroupId))
+  );
 }
 
 export async function exchangeAndVerifyEntraCallback(code: string, state: string): Promise<{
@@ -96,6 +136,10 @@ export async function exchangeAndVerifyEntraCallback(code: string, state: string
   const redirectUri =
     process.env.AZURE_REDIRECT_URI?.trim() ||
     `${(process.env.APP_URL || 'http://localhost:3000').replace(/\/$/, '')}/api/auth/entra/callback`;
+
+  if (!TENANT_GUID_REGEX.test(tenantId)) {
+    throw new Error('AZURE_TENANT_ID must be a valid Entra ID Tenant GUID.');
+  }
 
   const tokenEndpoint = new URL(`https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`);
   const body = new URLSearchParams({
@@ -149,7 +193,31 @@ export async function exchangeAndVerifyEntraCallback(code: string, state: string
       throw new Error('Verified Entra ID token missing required identity claims.');
     }
 
-    const role = mapEntraClaimsToRole(payload.roles, payload.groups);
+    let resolvedGroupIds: string[] = Array.isArray(payload.groups)
+      ? payload.groups.map((g) => String(g))
+      : [];
+
+    const allowedGroupId = process.env.ENTRA_ALLOWED_GROUP_ID?.trim();
+    // Handle Entra groups overage / omitted groups claim cleanly via Graph transitiveMemberOf lookup
+    if (
+      allowedGroupId &&
+      !isEntraClaimsAuthorizedForApp(payload.roles, payload.groups, resolvedGroupIds) &&
+      graphClient.isEntraConfigured()
+    ) {
+      const memberships = await graphClient.fetchAllPages<{ id?: string }>(
+        `/users/${encodeURIComponent(oid)}/transitiveMemberOf/microsoft.graph.group?$select=id`,
+        10
+      );
+      resolvedGroupIds = memberships.items.map((g) => (g.id || '').trim()).filter(Boolean);
+    }
+
+    if (!isEntraClaimsAuthorizedForApp(payload.roles, payload.groups, resolvedGroupIds)) {
+      throw new Error(
+        'Access denied: account is not a member of the authorized Entra ID security group (ENTRA_ALLOWED_GROUP_ID).'
+      );
+    }
+
+    const role = mapEntraClaimsToRole(payload.roles, resolvedGroupIds);
     await repository.upsertEntraRbacMember({
       oid,
       displayName: name,
@@ -181,13 +249,16 @@ interface GraphDirectoryMember {
 export async function syncEntraDirectoryRolesFromGraph(): Promise<{
   syncedCount: number;
   roleUpdates: number;
+  demotedCount: number;
   revokedSessions: number;
   skippedReason?: string;
+  skippedDemotionReason?: string;
 }> {
   if (!graphClient.isEntraConfigured()) {
     return {
       syncedCount: 0,
       roleUpdates: 0,
+      demotedCount: 0,
       revokedSessions: 0,
       skippedReason: 'Entra ID client credentials are not configured.',
     };
@@ -204,13 +275,19 @@ export async function syncEntraDirectoryRolesFromGraph(): Promise<{
     'Global Update Administrator': 3,
   };
 
-  const assignGroupMembers = async (groupId: string | undefined, targetRole: AdminRole) => {
+  let anyTruncated = false;
+
+  const assignGroupMembers = async (groupId: string | undefined, targetRole: AdminRole): Promise<boolean> => {
     const trimmed = groupId?.trim();
-    if (!trimmed) return;
-    const { items: members } = await graphClient.fetchAllPages<GraphDirectoryMember>(
-      `/groups/${encodeURIComponent(trimmed)}/members?$select=id,displayName,mail,userPrincipalName,department`,
-      5
+    if (!trimmed) return false;
+    // Use transitiveMembers/microsoft.graph.user so nested security groups resolve accurately without non-user objects
+    const { items: members, truncated } = await graphClient.fetchAllPages<GraphDirectoryMember>(
+      `/groups/${encodeURIComponent(trimmed)}/transitiveMembers/microsoft.graph.user?$select=id,displayName,mail,userPrincipalName,department`,
+      10
     );
+    if (truncated) {
+      anyTruncated = true;
+    }
     for (const m of members) {
       const email = (m.mail || m.userPrincipalName || '').trim();
       if (!m.id || !email) continue;
@@ -225,14 +302,36 @@ export async function syncEntraDirectoryRolesFromGraph(): Promise<{
         });
       }
     }
+    return true;
   };
 
-  await assignGroupMembers(process.env.ENTRA_OPERATOR_GROUP_ID, 'Intune Policy Operator');
-  await assignGroupMembers(process.env.ENTRA_ADMIN_GROUP_ID, 'Global Update Administrator');
+  const hasOperatorGroup = await assignGroupMembers(process.env.ENTRA_OPERATOR_GROUP_ID, 'Intune Policy Operator');
+  const hasAdminGroup = await assignGroupMembers(process.env.ENTRA_ADMIN_GROUP_ID, 'Global Update Administrator');
+
+  let allowedMemberSet: Set<string> | null = null;
+  let allowedFetchComplete = false;
+  const allowedGroupId = process.env.ENTRA_ALLOWED_GROUP_ID?.trim();
+  if (allowedGroupId) {
+    const allowedRes = await graphClient.fetchAllPages<GraphDirectoryMember>(
+      `/groups/${encodeURIComponent(allowedGroupId)}/transitiveMembers/microsoft.graph.user?$select=id,mail,userPrincipalName`,
+      10
+    );
+    if (!allowedRes.truncated) {
+      allowedFetchComplete = true;
+      allowedMemberSet = new Set<string>();
+      for (const m of allowedRes.items) {
+        if (m.id) allowedMemberSet.add(m.id.toLowerCase());
+        const email = (m.mail || m.userPrincipalName || '').trim().toLowerCase();
+        if (email) allowedMemberSet.add(email);
+      }
+    }
+  }
 
   let syncedCount = 0;
   let roleUpdates = 0;
+  let demotedCount = 0;
   let revokedSessions = 0;
+  let skippedDemotionReason: string | undefined;
 
   for (const entry of desiredByUser.values()) {
     const existing = await repository.findRbacMemberByIdentity(entry.oid, entry.email);
@@ -252,5 +351,68 @@ export async function syncEntraDirectoryRolesFromGraph(): Promise<{
     }
   }
 
-  return { syncedCount, roleUpdates, revokedSessions };
+  // Revoke privileges & sessions for Entra-managed accounts removed from both Admin & Operator security groups.
+  // Never mass-demote if Graph pagination was truncated or privileged groups were not both configured.
+  if (anyTruncated) {
+    skippedDemotionReason =
+      'Skipped Entra group removal demotion because Graph pagination reached page limit (incomplete directory snapshot).';
+    await repository.recordSystemEvent('warning', 'entra-rbac-sync', skippedDemotionReason, {
+      syncedCount,
+    });
+  } else if (!hasAdminGroup || !hasOperatorGroup) {
+    skippedDemotionReason =
+      'Skipped Entra group removal demotion because both ENTRA_ADMIN_GROUP_ID and ENTRA_OPERATOR_GROUP_ID must be configured.';
+  } else {
+    const currentDirectory = await repository.listRbacMembers();
+    const desiredIds = new Set(Array.from(desiredByUser.values()).map((u) => u.oid.toLowerCase()));
+
+    for (const member of currentDirectory) {
+      const isEntraManaged =
+        member.syncSource === 'Entra Graph Sync' || member.syncSource === 'Entra OIDC';
+      if (!isEntraManaged) continue;
+
+      const emailLower = member.email.trim().toLowerCase();
+      const oidLower = (member.entraObjectId || '').trim().toLowerCase();
+      const stillInPrivilegedGroup = desiredByUser.has(emailLower) || (oidLower && desiredIds.has(oidLower));
+
+      if (!stillInPrivilegedGroup && member.role !== 'Compliance Auditor') {
+        await repository.upsertEntraRbacMember({
+          oid: member.entraObjectId || member.id.replace(/^entra-/, ''),
+          displayName: member.displayName,
+          email: member.email,
+          role: 'Compliance Auditor',
+          department: member.department,
+          syncSource: 'Entra Graph Sync',
+        });
+        demotedCount += 1;
+        roleUpdates += 1;
+        revokedSessions += await repository.revokeSessionsForUser(member.entraObjectId, member.email);
+      } else if (
+        !stillInPrivilegedGroup &&
+        allowedFetchComplete &&
+        allowedMemberSet &&
+        !allowedMemberSet.has(emailLower) &&
+        (!oidLower || !allowedMemberSet.has(oidLower))
+      ) {
+        revokedSessions += await repository.revokeSessionsForUser(member.entraObjectId, member.email);
+      }
+    }
+
+    if (demotedCount > 0) {
+      await repository.recordSystemEvent(
+        'warning',
+        'entra-rbac-revocation',
+        `Demoted ${demotedCount} Entra-managed account(s) removed from security groups and revoked ${revokedSessions} stale session(s).`,
+        { demotedCount, revokedSessions }
+      );
+    }
+  }
+
+  return {
+    syncedCount,
+    roleUpdates,
+    demotedCount,
+    revokedSessions,
+    ...(skippedDemotionReason ? { skippedDemotionReason } : {}),
+  };
 }

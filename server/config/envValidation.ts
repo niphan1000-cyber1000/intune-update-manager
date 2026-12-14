@@ -18,8 +18,6 @@ const WEAK_SECRET_PATTERNS = [
 ];
 
 const GUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const TENANT_DOMAIN_OR_GUID_REGEX =
-  /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[a-z0-9.-]+\.[a-z]{2,})$/i;
 
 export function isProductionEnvironment(env: NodeJS.ProcessEnv = process.env): boolean {
   return (env.NODE_ENV || '').toLowerCase() === 'production';
@@ -89,9 +87,20 @@ export function validateRuntimeConfiguration(
         const sslMode = (dbUri.searchParams.get('sslmode') || '').toLowerCase();
         const sslFlag = (env.DATABASE_SSL || '').toLowerCase() === 'true';
         const allowInsecure = (env.DATABASE_SSL_ALLOW_INSECURE_LOCAL || '').toLowerCase() === 'true';
-        if (!sslFlag && !['require', 'verify-ca', 'verify-full'].includes(sslMode) && !allowInsecure) {
+        const rejectUnauthorizedEnv = (env.DATABASE_SSL_REJECT_UNAUTHORIZED || '').toLowerCase();
+
+        if (allowInsecure) {
+          errors.push('DATABASE_SSL_ALLOW_INSECURE_LOCAL cannot be "true" when NODE_ENV=production.');
+        }
+        if (rejectUnauthorizedEnv === 'false') {
+          errors.push('DATABASE_SSL_REJECT_UNAUTHORIZED cannot be "false" when NODE_ENV=production.');
+        }
+        if (['disable', 'allow', 'prefer'].includes(sslMode)) {
+          errors.push(`DATABASE_URL sslmode=${sslMode} is forbidden in production (require TLS).`);
+        }
+        if (!sslFlag && !['require', 'verify-ca', 'verify-full'].includes(sslMode)) {
           errors.push(
-            'DATABASE_URL must enforce TLS in production (set ?sslmode=require or DATABASE_SSL=true).'
+            'DATABASE_URL must enforce TLS in production (set ?sslmode=verify-full or ?sslmode=require, or DATABASE_SSL=true).'
           );
         }
       } catch {
@@ -124,8 +133,8 @@ export function validateRuntimeConfiguration(
     const clientSecret = env.AZURE_CLIENT_SECRET?.trim() || '';
     const redirectUri = env.AZURE_REDIRECT_URI?.trim() || '';
 
-    if (!tenantId || !TENANT_DOMAIN_OR_GUID_REGEX.test(tenantId)) {
-      errors.push('AZURE_TENANT_ID must be a valid Entra ID tenant GUID or verified domain in production.');
+    if (!tenantId || !GUID_REGEX.test(tenantId)) {
+      errors.push('AZURE_TENANT_ID must be a valid Entra ID Tenant GUID in production.');
     }
     if (!clientId || !GUID_REGEX.test(clientId)) {
       errors.push('AZURE_CLIENT_ID must be a valid Microsoft Entra App Registration GUID in production.');

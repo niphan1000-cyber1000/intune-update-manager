@@ -15,8 +15,8 @@ if grep -rnE "VITE_(AZURE_CLIENT_SECRET|SESSION_SECRET|DATABASE_URL|DEMO_ADMIN_P
   exit 1
 fi
 
-echo "[Security Scan] 2/5 Scanning source tree for committed private keys or hardcoded cloud secrets..."
-if grep -rnE "-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----" src/ server/ infra/ scripts/ 2>/dev/null; then
+echo "[Security Scan] 2/6 Scanning source tree for committed private keys or hardcoded cloud secrets..."
+if grep -rnE -- "-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----" src/ server/ infra/ scripts/; then
   echo "ERROR: Private key material detected in repository!" >&2
   exit 1
 fi

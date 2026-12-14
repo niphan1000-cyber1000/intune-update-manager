@@ -398,17 +398,105 @@ export async function executePolicyChangeOnGraph(
     }
 
     if ((cr.changeType === 'Create Feature Policy' || cr.changeType === 'Create Quality Policy') && values) {
+      if (!graphClient.isWufbBetaEnabled()) {
+        throw new UnsupportedGraphOperationError(
+          `WUfB Deployment Service "${cr.changeType}" requires Microsoft Graph Beta opt-in (ENABLE_WUFB_DS_BETA=true).`
+        );
+      }
+
+      const groups = await repository.listDeploymentGroups();
+      const matchedGroup = groups.find((g) => g.tier === cr.impact.targetGroup);
+      const targetAudienceGroupId =
+        typeof values.assignedGroupId === 'string' && values.assignedGroupId.trim()
+          ? values.assignedGroupId.trim()
+          : matchedGroup?.entraGroupId;
+
+      if (
+        !targetAudienceGroupId ||
+        ['unassigned', 'all-devices'].includes(targetAudienceGroupId.toLowerCase())
+      ) {
+        throw new GraphApiError(
+          `WUfB Deployment Service "${cr.changeType}" requires a valid target Entra Group ID for audience targeting.`,
+          422,
+          'DEPLOYMENT_AUDIENCE_REQUIRED'
+        );
+      }
+
+      const expectedCatalogType =
+        cr.changeType === 'Create Quality Policy'
+          ? '#microsoft.graph.windowsUpdates.qualityUpdateCatalogEntry'
+          : '#microsoft.graph.windowsUpdates.featureUpdateCatalogEntry';
+
+      let catalogEntryId =
+        typeof values.catalogEntryId === 'string' && values.catalogEntryId.trim()
+          ? values.catalogEntryId.trim()
+          : '';
+
+      if (!catalogEntryId) {
+        const searchTerms = [
+          typeof values.kbArticle === 'string' ? values.kbArticle : '',
+          typeof values.targetVersion === 'string' ? values.targetVersion : '',
+          typeof values.releaseId === 'string' ? values.releaseId : '',
+          cr.targetPolicyName,
+        ]
+          .map((t) => t.trim().toLowerCase())
+          .filter(Boolean);
+
+        const catalogPage = await graphClient.fetchAllPages<{
+          id?: string;
+          displayName?: string;
+          '@odata.type'?: string;
+        }>('/admin/windows/updates/catalog/entries', 5, { apiVersion: 'beta' });
+
+        const matchedEntry = catalogPage.items.find((entry) => {
+          if (!entry.id) return false;
+          if (entry['@odata.type'] && entry['@odata.type'] !== expectedCatalogType) {
+            return false;
+          }
+          const haystack = `${entry.id} ${entry.displayName || ''}`.toLowerCase();
+          return searchTerms.some((term) => haystack.includes(term));
+        });
+        catalogEntryId = matchedEntry?.id?.trim() || '';
+      }
+
+      if (!catalogEntryId) {
+        throw new GraphApiError(
+          `Unable to resolve a verified Microsoft Update Catalog Entry ID for "${cr.targetPolicyName}". Supply catalogEntryId or ensure the update exists in /beta/admin/windows/updates/catalog/entries.`,
+          422,
+          'CATALOG_ENTRY_NOT_RESOLVED'
+        );
+      }
+
+      // Resolve Entra device IDs from target security group (including nested groups) for audience targeting
+      const memberDevices = await graphClient.fetchAllPages<{ id?: string; deviceId?: string }>(
+        `/groups/${encodeURIComponent(targetAudienceGroupId)}/transitiveMembers/microsoft.graph.device?$select=id,deviceId`,
+        10
+      );
+      const azureAdDeviceIds = Array.from(
+        new Set(
+          memberDevices.items
+            .map((d) => (d.deviceId || d.id || '').trim())
+            .filter(Boolean)
+        )
+      );
+
+      if (azureAdDeviceIds.length === 0) {
+        throw new GraphApiError(
+          `Target Entra audience group "${targetAudienceGroupId}" contains zero Azure AD device IDs to target.`,
+          422,
+          'DEPLOYMENT_AUDIENCE_EMPTY'
+        );
+      }
+
       const created = await graphClient.request<{ id?: string }>('/admin/windows/updates/deployments', {
         method: 'POST',
+        apiVersion: 'beta',
         body: {
           content: {
             '@odata.type': '#microsoft.graph.windowsUpdates.catalogContent',
             catalogEntry: {
-              '@odata.type':
-                cr.changeType === 'Create Quality Policy'
-                  ? '#microsoft.graph.windowsUpdates.qualityUpdateCatalogEntry'
-                  : '#microsoft.graph.windowsUpdates.featureUpdateCatalogEntry',
-              displayName: cr.targetPolicyName,
+              '@odata.type': expectedCatalogType,
+              id: catalogEntryId,
             },
           },
           settings: {
@@ -422,26 +510,53 @@ export async function executePolicyChangeOnGraph(
       const deploymentId = created?.id;
       if (!deploymentId) {
         throw new GraphApiError(
-          'Graph verification failed: POST /admin/windows/updates/deployments did not return a deployment id.',
+          'Graph verification failed: POST /beta/admin/windows/updates/deployments did not return a deployment id.',
           502,
           'GRAPH_VERIFICATION_FAILED'
         );
       }
 
-      await verifyWithConsistencyRetry(async () => {
-        const verifiedDep = await graphClient.request<{ id?: string }>(
-          `/admin/windows/updates/deployments/${encodeURIComponent(deploymentId)}`
+      try {
+        await graphClient.request(
+          `/admin/windows/updates/deployments/${encodeURIComponent(deploymentId)}/audience/updateAudienceById`,
+          {
+            method: 'POST',
+            apiVersion: 'beta',
+            body: {
+              memberEntityType: 'microsoft.graph.windowsUpdates.azureADDevice',
+              addMembers: azureAdDeviceIds,
+            },
+          }
         );
-        if (!verifiedDep || verifiedDep.id !== deploymentId) {
-          throw new GraphApiError(
-            `Graph read-back verification failed for WUfB deployment ${deploymentId}.`,
-            502,
-            'GRAPH_VERIFICATION_FAILED'
-          );
-        }
-      });
 
-      const details = `Deployed & verified WUfB DS ${cr.changeType} "${cr.targetPolicyName}" (${deploymentId}) via Microsoft Graph.`;
+        await verifyWithConsistencyRetry(async () => {
+          const verifiedDep = await graphClient.request<{
+            id?: string;
+            content?: { catalogEntry?: { id?: string } };
+          }>(`/admin/windows/updates/deployments/${encodeURIComponent(deploymentId)}`, {
+            apiVersion: 'beta',
+          });
+          if (!verifiedDep || verifiedDep.id !== deploymentId) {
+            throw new GraphApiError(
+              `Graph read-back verification failed for WUfB deployment ${deploymentId}.`,
+              502,
+              'GRAPH_VERIFICATION_FAILED'
+            );
+          }
+        });
+      } catch (postCreateErr) {
+        try {
+          await graphClient.request(`/admin/windows/updates/deployments/${encodeURIComponent(deploymentId)}`, {
+            method: 'DELETE',
+            apiVersion: 'beta',
+          });
+        } catch {
+          // Best-effort cleanup of untargeted deployment
+        }
+        throw postCreateErr;
+      }
+
+      const details = `Deployed & verified WUfB DS ${cr.changeType} "${cr.targetPolicyName}" (deployment ${deploymentId}, catalog ${catalogEntryId}, ${azureAdDeviceIds.length} targeted devices) via Microsoft Graph Beta.`;
       await repository.recordPolicyDeployment({
         changeRequestId: cr.id,
         policyId: deploymentId,

@@ -43,8 +43,12 @@ Intune Update Manager is a single-tenant enterprise control plane for IT Adminis
 4. **Governance & Separation of Duties**: Production policy modifications flow through `Create Change Request -> Impact Analysis -> Independent Approval -> Idempotent Deployment -> Monitoring -> Configuration Rollback`.
 
 ## 4. Target Azure Enterprise Hosting Topology
-- **Identity**: Microsoft Entra ID (Single-Tenant OIDC + Conditional Access + MFA)
-- **Compute**: Azure App Service (Web + API) & Azure Container Apps Jobs (Scheduled Graph Sync Worker)
-- **Database**: Azure Database for PostgreSQL Flexible Server (Private Endpoint, PITR backups)
-- **Secrets**: Azure Key Vault + Managed Identity (zero secrets in code or client bundles)
-- **Messaging & Observability**: Azure Service Bus + Application Insights + Log Analytics + Azure Front Door WAF
+- **Identity**: Microsoft Entra ID (Single-Tenant OIDC + PKCE + Tenant GUID Verification + `ENTRA_ALLOWED_GROUP_ID` Allowlist + Conditional Access + MFA)
+- **Compute (Provisioned in Terraform)**: Azure Container Apps (`ca-intune-um-*`, min 2 replicas) + Azure Container Apps Job (`caj-intune-um-migrate-*`) for serialized pre-release DDL migrations
+- **Database (Provisioned in Terraform)**: Azure Database for PostgreSQL Flexible Server (Private VNet Subnet + Private DNS, mandatory verified TLS, PITR backups, AES-256-GCM DR exports)
+- **Container Registry & Secrets (Provisioned in Terraform)**: Private Azure Container Registry (`sku = "Premium"`, Private Endpoint, Managed Identity `AcrPull`) + Azure Key Vault (Private Endpoint + RBAC) + Private DR Storage Account
+- **Network Edge & Observability (Target Production Cutover / Deferred Phase)**:
+  - **Azure Front Door Premium WAF + Internal Container Apps Ingress (`internal_only_ingress = true`)**: Planned for external edge termination prior to internet-facing production exposure. Until Front Door WAF is provisioned, `internal_only_ingress` defaults to `false` (external Container Apps ingress with app-level Helmet, rate limiting, CSRF, and OIDC protections — **accepted staging/pipeline-validation risk; must be switched to `internal_only_ingress = true` behind WAF before production go-live**).
+  - **Self-Hosted CI/CD Runner (`snet-ci-runner`)**: Subnets are provisioned in Terraform; VNet-integrated runner VM/VMSS registration and Docker push connectivity are an external operational prerequisite.
+  - **Azure Monitor / Log Analytics**: Log Analytics workspace & diagnostic alerts are provisioned; full Application Insights APM dashboards remain a post-pipeline observability enhancement.
+
