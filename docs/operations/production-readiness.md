@@ -177,14 +177,11 @@ When Azure Container Apps issues a `SIGTERM`:
 
 ## 9. Private Azure Container Registry & VNet Build/Push/Pull Path (R5.3.3)
 
-1. **Zero Public Ingress on ACR:**
-   - `azurerm_container_registry.acr` uses `sku = "Premium"` with `public_network_access_enabled = false`, `admin_enabled = false`, `anonymous_pull_enabled = false`, `data_endpoint_enabled = true`, and `network_rule_bypass_option = "AzureServices"`.
-   - Runtime pulls from `ca-intune-um-*` and `caj-intune-um-migrate-*` occur inside `snet-container-apps` over `pe-acr-intune-um-*` (`snet-private-endpoints`) and `privatelink.azurecr.io` using User-Assigned Managed Identity (`AcrPull`).
-2. **CI/CD Build & Push Path (`deploy-azure`):**
-   - Image builds and pushes execute on a VNet-connected runner inside `snet-ci-runner` (configured via GitHub Actions `vars.AZURE_PRIVATE_RUNNER`, defaulting to `self-hosted`).
-   - Before `az acr login` and `docker push`, `.github/workflows/azure-deploy.yml` explicitly verifies `publicNetworkAccess == "Disabled"` and checks that `${ACR_NAME}.azurecr.io` resolves to an RFC 1918 Private Endpoint IP rather than a public endpoint.
-
----
+1. **Registry access:**
+   - `azurerm_container_registry.acr` is `Standard` with a public endpoint, `admin_enabled = false` and `anonymous_pull_enabled = false`, so every push and pull needs Entra ID.
+   - `.github/workflows/azure-deploy.yml` builds and pushes from a GitHub-hosted runner. The deployer identity needs `AcrPush` on the registry.
+   - The app and migration job pull with the User-Assigned Managed Identity (`AcrPull`).
+   - A Private Endpoint (Premium SKU plus a VNet runner) was deferred to avoid operating a self-hosted runner.
 
 ## 10. Durable Deployment Recovery, Lease Renewal & Network Hardening (R5.3.4)
 
@@ -233,6 +230,5 @@ When Azure Container Apps issues a `SIGTERM`:
 5. **Production Ingress & Edge Policy (`infra/terraform/variables.tf`, `main.tf`):**
    - `internal_only_ingress` defaults to `true`, and `azurerm_container_app.app` enforces a Terraform `precondition` rejecting `internal_only_ingress = false` in `production` unless `waf_edge_protected = true` (Azure Front Door / App Gateway WAF verified).
    - Separate `staging.tfvars.example` and `production.tfvars.example` prevent staging exposure overrides from leaking into production.
-6. **Pre-Go-Live Staging Verification & Self-Hosted Runner Prerequisites:**
-   - **Self-Hosted VNet CI Runner:** Before running `.github/workflows/azure-deploy.yml`, register a hardened VNet-integrated Linux runner in `snet-ci-runner` (patched OS, Docker Engine, Azure CLI, OIDC federated credentials only, no static PATs/SP secrets).
-   - **Live Staging Drills Required Before Customer Tenant Sign-Off:** Run `terraform plan` + `terraform apply` in Staging, verify Private DNS resolution (`privatelink.azurecr.io`, `privatelink.postgres.database.azure.com`, `privatelink.vaultcore.azure.net`), verify `caj-intune-um-migrate-*` execution, verify live Entra/Graph integration (including WUfB audience read-back if `ENABLE_WUFB_DS_BETA=true`), and execute an end-to-end PostgreSQL backup + `scripts/dr-restore.sh` + `npm run dr:verify` + Container App revision rollback drill.
+6. **Pre-Go-Live Staging Verification:**
+   - **Live Staging Drills Required Before Customer Tenant Sign-Off:** Run `terraform plan` + `terraform apply` in Staging, verify Private DNS resolution (`privatelink.postgres.database.azure.com`, `privatelink.vaultcore.azure.net`), verify `caj-intune-um-migrate-*` execution, verify live Entra/Graph integration (including WUfB audience read-back if `ENABLE_WUFB_DS_BETA=true`), and execute an end-to-end PostgreSQL backup + `scripts/dr-restore.sh` + `npm run dr:verify` + Container App revision rollback drill.

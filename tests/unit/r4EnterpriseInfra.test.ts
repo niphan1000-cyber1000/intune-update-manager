@@ -100,8 +100,8 @@ describe('R4.1 Enterprise Infrastructure & Authenticated DR Crypto', () => {
     // User-Assigned Managed Identity, Key Vault secret refs & passwordless ACR AcrPull
     expect(tfMain).toContain('resource "azurerm_user_assigned_identity" "app"');
     expect(tfMain).toContain('resource "azurerm_container_registry" "acr"');
-    expect(tfMain).toContain('admin_enabled                 = false');
-    expect(tfMain).toContain('anonymous_pull_enabled        = false');
+    expect(tfMain).toMatch(/admin_enabled\s*=\s*false/);
+    expect(tfMain).toMatch(/anonymous_pull_enabled\s*=\s*false/);
     expect(tfMain).toContain('role_definition_name = "AcrPull"');
     expect(tfMain).toContain('key_vault_secret_id = azurerm_key_vault_secret.database_url.versionless_id');
     expect(tfMain).toContain('key_vault_secret_id = azurerm_key_vault_secret.session_secret.versionless_id');

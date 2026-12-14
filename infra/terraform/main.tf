@@ -88,13 +88,6 @@ resource "azurerm_subnet" "private_endpoints" {
   address_prefixes     = [var.private_endpoints_subnet_prefix]
 }
 
-resource "azurerm_subnet" "ci_runner" {
-  name                 = "snet-ci-runner"
-  resource_group_name  = azurerm_resource_group.main.name
-  virtual_network_name = azurerm_virtual_network.main.name
-  address_prefixes     = [var.ci_runner_subnet_prefix]
-}
-
 resource "azurerm_network_security_group" "postgres" {
   name                = "nsg-psql-${var.environment}"
   location            = azurerm_resource_group.main.location
@@ -148,18 +141,6 @@ resource "azurerm_network_security_group" "private_endpoints" {
   }
 
   security_rule {
-    name                       = "AllowCiRunnerHttpsInbound"
-    priority                   = 110
-    direction                  = "Inbound"
-    access                     = "Allow"
-    protocol                   = "Tcp"
-    source_port_range          = "*"
-    destination_port_range     = "443"
-    source_address_prefix      = var.ci_runner_subnet_prefix
-    destination_address_prefix = var.private_endpoints_subnet_prefix
-  }
-
-  security_rule {
     name                       = "DenyAllOtherInbound"
     priority                   = 4096
     direction                  = "Inbound"
@@ -192,53 +173,19 @@ resource "azurerm_user_assigned_identity" "app" {
   resource_group_name = azurerm_resource_group.main.name
 }
 
-# R4.1 / R5.3.3: Private Azure Container Registry (Premium SKU, zero public ingress, Private Endpoint + Managed Identity AcrPull)
+# Azure Container Registry. Public endpoint so GitHub-hosted runners can push; access still needs
+# Entra ID (admin and anonymous pull are disabled) and the app pulls with its Managed Identity.
 resource "azurerm_container_registry" "acr" {
-  name                          = substr(lower("acrintuneum${var.environment == "production" ? "prod" : "stg"}${var.resource_suffix}"), 0, 50)
-  resource_group_name           = azurerm_resource_group.main.name
-  location                      = azurerm_resource_group.main.location
-  sku                           = "Premium"
-  admin_enabled                 = false
-  anonymous_pull_enabled        = false
-  public_network_access_enabled = false
-  network_rule_bypass_option    = "AzureServices"
-  data_endpoint_enabled         = true
+  name                   = substr(lower("acrintuneum${var.environment == "production" ? "prod" : "stg"}${var.resource_suffix}"), 0, 50)
+  resource_group_name    = azurerm_resource_group.main.name
+  location               = azurerm_resource_group.main.location
+  sku                    = "Standard"
+  admin_enabled          = false
+  anonymous_pull_enabled = false
 
   tags = {
     application = "intune-update-manager"
     environment = var.environment
-  }
-}
-
-resource "azurerm_private_dns_zone" "acr" {
-  name                = "privatelink.azurecr.io"
-  resource_group_name = azurerm_resource_group.main.name
-}
-
-resource "azurerm_private_dns_zone_virtual_network_link" "acr" {
-  name                  = "pdnslink-acr-${var.environment}"
-  resource_group_name   = azurerm_resource_group.main.name
-  private_dns_zone_name = azurerm_private_dns_zone.acr.name
-  virtual_network_id    = azurerm_virtual_network.main.id
-  registration_enabled  = false
-}
-
-resource "azurerm_private_endpoint" "acr" {
-  name                = "pe-acr-intune-um-${var.environment}"
-  location            = azurerm_resource_group.main.location
-  resource_group_name = azurerm_resource_group.main.name
-  subnet_id           = azurerm_subnet.private_endpoints.id
-
-  private_service_connection {
-    name                           = "psc-acr"
-    private_connection_resource_id = azurerm_container_registry.acr.id
-    subresource_names              = ["registry"]
-    is_manual_connection           = false
-  }
-
-  private_dns_zone_group {
-    name                 = "default"
-    private_dns_zone_ids = [azurerm_private_dns_zone.acr.id]
   }
 }
 
@@ -566,8 +513,6 @@ resource "azurerm_container_app" "app" {
     azurerm_role_assignment.app_kv_secrets_user,
     azurerm_role_assignment.app_acr_pull,
     azurerm_role_assignment.app_dr_storage_blob,
-    azurerm_private_endpoint.acr,
-    azurerm_private_dns_zone_virtual_network_link.acr,
   ]
 }
 
@@ -641,8 +586,6 @@ resource "azurerm_container_app_job" "db_migrate" {
   depends_on = [
     azurerm_role_assignment.app_kv_secrets_user,
     azurerm_role_assignment.app_acr_pull,
-    azurerm_private_endpoint.acr,
-    azurerm_private_dns_zone_virtual_network_link.acr,
     azurerm_postgresql_flexible_server_database.app_db,
     azurerm_key_vault_secret.database_url,
   ]
