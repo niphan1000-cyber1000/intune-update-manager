@@ -261,6 +261,18 @@ describe('Microsoft Graph Client, Sync Worker & Entra OIDC Controls', () => {
         if (url.includes('login.microsoftonline.com')) {
           return new Response(JSON.stringify({ access_token: 'tok-wufb', expires_in: 3600 }), { status: 200 });
         }
+        if (url.endsWith('/beta/admin/windows/updates/catalog/entries/cat-entry-24h2-prod')) {
+          return new Response(
+            JSON.stringify({
+              '@odata.type': '#microsoft.graph.windowsUpdates.featureUpdateCatalogEntry',
+              id: 'cat-entry-24h2-prod',
+              displayName: 'Windows 11, version 24H2',
+              version: '24H2',
+              deployableUntilDateTime: '2029-12-31T00:00:00Z',
+            }),
+            { status: 200 }
+          );
+        }
         if (url.includes('/beta/admin/windows/updates/catalog/entries')) {
           return new Response(
             JSON.stringify({
@@ -269,6 +281,8 @@ describe('Microsoft Graph Client, Sync Worker & Entra OIDC Controls', () => {
                   '@odata.type': '#microsoft.graph.windowsUpdates.featureUpdateCatalogEntry',
                   id: 'cat-entry-24h2-prod',
                   displayName: 'Windows 11, version 24H2',
+                  version: '24H2',
+                  deployableUntilDateTime: '2029-12-31T00:00:00Z',
                 },
               ],
             }),
@@ -287,9 +301,29 @@ describe('Microsoft Graph Client, Sync Worker & Entra OIDC Controls', () => {
         if (url.includes('/beta/admin/windows/updates/deployments/wufb-dep-9001/audience/updateAudienceById')) {
           return new Response(null, { status: 204 });
         }
+        if (url.includes('/beta/admin/windows/updates/deployments/wufb-dep-9001/audience/members')) {
+          return new Response(
+            JSON.stringify({
+              value: [{ '@odata.type': '#microsoft.graph.windowsUpdates.azureADDevice', id: 'obj-1' }],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/beta/admin/windows/updates/deployments/wufb-dep-9001/audience/exclusions')) {
+          return new Response(JSON.stringify({ value: [] }), { status: 200 });
+        }
         if (url.endsWith('/beta/admin/windows/updates/deployments/wufb-dep-9001')) {
           return new Response(
-            JSON.stringify({ id: 'wufb-dep-9001', content: { catalogEntry: { id: 'cat-entry-24h2-prod' } } }),
+            JSON.stringify({
+              id: 'wufb-dep-9001',
+              state: { effectiveValue: 'offering' },
+              content: {
+                catalogEntry: {
+                  '@odata.type': '#microsoft.graph.windowsUpdates.featureUpdateCatalogEntry',
+                  id: 'cat-entry-24h2-prod',
+                },
+              },
+            }),
             { status: 200 }
           );
         }
@@ -325,7 +359,15 @@ describe('Microsoft Graph Client, Sync Worker & Entra OIDC Controls', () => {
       );
 
       expect(res.executedOnGraph).toBe(true);
+      expect(res.verifiedOnGraph).toBe(true);
+      expect(res.audienceVerified).toBe(true);
+      expect(res.deploymentLifecycleState).toBe('Offering');
       expect(res.graphPolicyId).toBe('wufb-dep-9001');
+
+      const catalogGet = calledEndpoints.find((c) =>
+        c.url.endsWith('/beta/admin/windows/updates/catalog/entries/cat-entry-24h2-prod')
+      );
+      expect(catalogGet).toBeDefined();
 
       const postDep = calledEndpoints.find(
         (c) => c.url.endsWith('/beta/admin/windows/updates/deployments') && c.method === 'POST'
@@ -338,7 +380,9 @@ describe('Microsoft Graph Client, Sync Worker & Entra OIDC Controls', () => {
         c.url.includes('/beta/admin/windows/updates/deployments/wufb-dep-9001/audience/updateAudienceById')
       );
       expect(audCall).toBeDefined();
-      expect(JSON.parse(audCall!.body!).addMembers).toEqual(['aad-dev-111']);
+      const audBody = JSON.parse(audCall!.body!);
+      expect(audBody.memberEntityType).toBe('#microsoft.graph.windowsUpdates.azureADDevice');
+      expect(audBody.addMembers).toEqual(['obj-1']);
     } finally {
       process.env.NODE_ENV = 'test';
       delete process.env.ENABLE_WUFB_DS_BETA;

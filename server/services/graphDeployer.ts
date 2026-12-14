@@ -21,11 +21,22 @@ export class UnsupportedGraphOperationError extends Error {
   }
 }
 
+export type WufbDeploymentLifecycleState =
+  | 'Created'
+  | 'Audience Assigned'
+  | 'Verified'
+  | 'Offering'
+  | 'Succeeded'
+  | 'Failed'
+  | 'Unknown';
+
 export interface GraphExecutionResult {
   executedOnGraph: boolean;
   verifiedOnGraph: boolean;
   outcome: 'Succeeded' | 'Simulated (Mock Mode)';
   graphPolicyId?: string;
+  deploymentLifecycleState?: WufbDeploymentLifecycleState;
+  audienceVerified?: boolean;
   details: string;
 }
 
@@ -52,15 +63,14 @@ interface GraphRingResponse {
   qualityUpdatesPaused?: boolean;
 }
 
-async function verifyWithConsistencyRetry(
-  fn: () => Promise<void>,
+async function verifyWithConsistencyRetry<T>(
+  fn: () => Promise<T>,
   maxAttempts = 3
-): Promise<void> {
+): Promise<T> {
   const isTestEnv = process.env.NODE_ENV === 'test';
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      await fn();
-      return;
+      return await fn();
     } catch (err) {
       const isRetryableVerification =
         err instanceof GraphApiError &&
@@ -72,6 +82,7 @@ async function verifyWithConsistencyRetry(
       await new Promise((r) => setTimeout(r, delayMs));
     }
   }
+  throw new GraphApiError('Graph verification retries exhausted.', 502, 'GRAPH_VERIFICATION_FAILED');
 }
 
 async function verifyRingOnGraph(
@@ -122,6 +133,326 @@ async function verifyRingOnGraph(
       }
     }
   });
+}
+
+export interface GraphCatalogEntry {
+  id?: string;
+  displayName?: string;
+  catalogName?: string;
+  shortName?: string;
+  version?: string;
+  buildNumber?: string;
+  releaseDateTime?: string;
+  deployableUntilDateTime?: string;
+  isExpeditable?: boolean;
+  qualityUpdateCadence?: string;
+  '@odata.type'?: string;
+}
+
+export interface WufbDeploymentReadbackResult {
+  deploymentId: string;
+  catalogEntryId: string;
+  catalogType?: string;
+  lifecycleState: WufbDeploymentLifecycleState;
+  verifiedMemberIds: string[];
+  excludedMemberIds: string[];
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function isCatalogEntryExpired(entry: GraphCatalogEntry, nowMs = Date.now()): boolean {
+  if (!entry.deployableUntilDateTime) return false;
+  const parsed = Date.parse(entry.deployableUntilDateTime);
+  if (Number.isNaN(parsed)) return true;
+  return parsed <= nowMs;
+}
+
+export function catalogEntryMatchesRequest(
+  entry: GraphCatalogEntry,
+  cr: PolicyChangeRequest,
+  values: Record<string, unknown>,
+  expectedCatalogType: string
+): boolean {
+  if (!entry.id || !entry.id.trim()) return false;
+  if (entry['@odata.type'] !== expectedCatalogType) {
+    return false;
+  }
+
+  if (cr.changeType === 'Create Quality Policy') {
+    if (values.expediteEnabled && entry.isExpeditable === false) {
+      return false;
+    }
+
+    const kbArticle = typeof values.kbArticle === 'string' ? values.kbArticle.trim() : '';
+    const releaseId = typeof values.releaseId === 'string' ? values.releaseId.trim() : '';
+
+    if (kbArticle) {
+      const kbRegex = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(kbArticle)}(?:$|[^a-z0-9])`, 'i');
+      const fields = [entry.id, entry.catalogName || '', entry.displayName || '', entry.shortName || ''];
+      return fields.some((field) => kbRegex.test(field.trim()));
+    }
+
+    if (releaseId) {
+      const targetLower = releaseId.toLowerCase();
+      return [entry.id, entry.catalogName, entry.displayName, entry.shortName]
+        .filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+        .some((field) => field.trim().toLowerCase() === targetLower);
+    }
+
+    return false;
+  }
+
+  // Create Feature Policy: strict exact match on version / buildNumber / exact displayName — never broad substring OR
+  const targetVersion = typeof values.targetVersion === 'string' ? values.targetVersion.trim() : '';
+  const buildNumber = typeof values.buildNumber === 'string' ? values.buildNumber.trim() : '';
+  const releaseId = typeof values.releaseId === 'string' ? values.releaseId.trim() : '';
+
+  if (buildNumber) {
+    return (entry.buildNumber || '').trim().toLowerCase() === buildNumber.toLowerCase();
+  }
+
+  const selector = targetVersion || releaseId;
+  if (!selector) {
+    const policyLower = cr.targetPolicyName.trim().toLowerCase();
+    return Boolean(policyLower && (entry.displayName || '').trim().toLowerCase() === policyLower);
+  }
+
+  const selectorLower = selector.toLowerCase();
+  if (
+    entry.id.trim().toLowerCase() === selectorLower ||
+    (entry.version || '').trim().toLowerCase() === selectorLower ||
+    (entry.displayName || '').trim().toLowerCase() === selectorLower
+  ) {
+    return true;
+  }
+
+  const featureTokenMatch = selector.match(/\b(\d{2}H[12])\b/i);
+  if (featureTokenMatch) {
+    const reqFeatureToken = featureTokenMatch[1].toLowerCase();
+    const entryTokenMatch = `${entry.version || ''} ${entry.displayName || ''}`.match(/\b(\d{2}H[12])\b/i);
+    if (!entryTokenMatch || entryTokenMatch[1].toLowerCase() !== reqFeatureToken) {
+      return false;
+    }
+
+    const reqOsFamily = selectorLower.match(/\b(windows\s+(?:10|11))\b/)?.[1];
+    const entryDisplayLower = (entry.displayName || '').trim().toLowerCase();
+    const entryOsFamily = entryDisplayLower.match(/\b(windows\s+(?:10|11))\b/)?.[1];
+    if (reqOsFamily && entryOsFamily && reqOsFamily !== entryOsFamily) {
+      return false;
+    }
+    return true;
+  }
+
+  return false;
+}
+
+async function resolveAndVerifyWufbCatalogEntry(
+  cr: PolicyChangeRequest,
+  values: Record<string, unknown>,
+  expectedCatalogType: string
+): Promise<string> {
+  let catalogEntryId =
+    typeof values.catalogEntryId === 'string' && values.catalogEntryId.trim()
+      ? values.catalogEntryId.trim()
+      : '';
+
+  if (!catalogEntryId) {
+    const catalogPage = await graphClient.fetchAllPages<GraphCatalogEntry>(
+      '/admin/windows/updates/catalog/entries',
+      10,
+      { apiVersion: 'beta' }
+    );
+
+    const matchedAll = catalogPage.items.filter((entry) =>
+      catalogEntryMatchesRequest(entry, cr, values, expectedCatalogType)
+    );
+    const deployableMatches = matchedAll.filter((entry) => !isCatalogEntryExpired(entry));
+    const expiredMatches = matchedAll.filter((entry) => isCatalogEntryExpired(entry));
+
+    if (deployableMatches.length > 1) {
+      const candidateList = deployableMatches
+        .slice(0, 5)
+        .map((c) => `${c.id} (${c.displayName || c.catalogName || 'unnamed'})`)
+        .join(', ');
+      throw new GraphApiError(
+        `Multiple Microsoft Update Catalog entries matched "${cr.targetPolicyName}": ${candidateList}. Specify an exact catalogEntryId instead of selecting automatically.`,
+        422,
+        'CATALOG_ENTRY_AMBIGUOUS'
+      );
+    }
+
+    if (deployableMatches.length === 0 && expiredMatches.length > 0) {
+      throw new GraphApiError(
+        `Matching Microsoft Update Catalog entry for "${cr.targetPolicyName}" has passed its deployableUntilDateTime and can no longer be deployed.`,
+        422,
+        'CATALOG_ENTRY_EXPIRED'
+      );
+    }
+
+    if (deployableMatches.length === 0) {
+      throw new GraphApiError(
+        `Unable to resolve an exact, non-expired Microsoft Update Catalog Entry for "${cr.targetPolicyName}". Supply catalogEntryId or ensure the exact update exists in /beta/admin/windows/updates/catalog/entries.`,
+        422,
+        'CATALOG_ENTRY_NOT_RESOLVED'
+      );
+    }
+
+    catalogEntryId = deployableMatches[0].id!.trim();
+  }
+
+  // Always GET the selected/supplied catalog entry directly before creating deployment
+  const verifiedCatalog = await graphClient.request<GraphCatalogEntry>(
+    `/admin/windows/updates/catalog/entries/${encodeURIComponent(catalogEntryId)}`,
+    { apiVersion: 'beta' }
+  );
+  if (!verifiedCatalog || verifiedCatalog.id !== catalogEntryId) {
+    throw new GraphApiError(
+      `Catalog Entry GET verification failed for "${catalogEntryId}".`,
+      422,
+      'CATALOG_ENTRY_NOT_RESOLVED'
+    );
+  }
+  if (verifiedCatalog['@odata.type'] !== expectedCatalogType) {
+    throw new GraphApiError(
+      `Catalog Entry "${catalogEntryId}" has type "${verifiedCatalog['@odata.type'] || 'unknown'}", expected "${expectedCatalogType}".`,
+      422,
+      'CATALOG_ENTRY_TYPE_MISMATCH'
+    );
+  }
+  if (isCatalogEntryExpired(verifiedCatalog)) {
+    throw new GraphApiError(
+      `Catalog Entry "${catalogEntryId}" expired at ${verifiedCatalog.deployableUntilDateTime} and cannot be deployed.`,
+      422,
+      'CATALOG_ENTRY_EXPIRED'
+    );
+  }
+  if (cr.changeType === 'Create Quality Policy' && values.expediteEnabled && verifiedCatalog.isExpeditable === false) {
+    throw new GraphApiError(
+      `Catalog Entry "${catalogEntryId}" does not support expedited quality rollout.`,
+      422,
+      'CATALOG_ENTRY_NOT_EXPEDITABLE'
+    );
+  }
+
+  return catalogEntryId;
+}
+
+export async function verifyWufbDeploymentAndAudience(params: {
+  deploymentId: string;
+  expectedCatalogEntryId?: string;
+  expectedCatalogType?: string;
+  expectedDeviceObjectIds?: string[];
+}): Promise<WufbDeploymentReadbackResult> {
+  const { deploymentId, expectedCatalogEntryId, expectedCatalogType, expectedDeviceObjectIds } = params;
+
+  const verifiedDep = await graphClient.request<{
+    id?: string;
+    state?: { effectiveValue?: string; requestedValue?: string };
+    content?: { catalogEntry?: { id?: string; '@odata.type'?: string } };
+  }>(`/admin/windows/updates/deployments/${encodeURIComponent(deploymentId)}`, {
+    apiVersion: 'beta',
+  });
+
+  if (!verifiedDep || verifiedDep.id !== deploymentId) {
+    throw new GraphApiError(
+      `Graph read-back verification failed for WUfB deployment ${deploymentId}.`,
+      502,
+      'GRAPH_VERIFICATION_FAILED'
+    );
+  }
+
+  const actualCatalogId = verifiedDep.content?.catalogEntry?.id?.trim() || '';
+  if (expectedCatalogEntryId && actualCatalogId !== expectedCatalogEntryId) {
+    throw new GraphApiError(
+      `WUfB deployment ${deploymentId} catalog mismatch: expected ${expectedCatalogEntryId}, observed ${actualCatalogId || 'none'}.`,
+      502,
+      'GRAPH_VERIFICATION_FAILED'
+    );
+  }
+
+  const actualCatalogType = verifiedDep.content?.catalogEntry?.['@odata.type'];
+  if (expectedCatalogType && actualCatalogType && actualCatalogType !== expectedCatalogType) {
+    throw new GraphApiError(
+      `WUfB deployment ${deploymentId} catalog type mismatch: expected ${expectedCatalogType}, observed ${actualCatalogType}.`,
+      502,
+      'GRAPH_VERIFICATION_FAILED'
+    );
+  }
+
+  const rawState = (verifiedDep.state?.effectiveValue || verifiedDep.state?.requestedValue || '').toLowerCase();
+  if (rawState === 'faulted' || rawState === 'archived') {
+    throw new GraphApiError(
+      `WUfB deployment ${deploymentId} entered unhealthy Graph state "${rawState}".`,
+      502,
+      'GRAPH_VERIFICATION_FAILED'
+    );
+  }
+
+  const membersPage = await graphClient.fetchAllPages<{ id?: string }>(
+    `/admin/windows/updates/deployments/${encodeURIComponent(deploymentId)}/audience/members`,
+    10,
+    { apiVersion: 'beta' }
+  );
+  const verifiedMemberIds = Array.from(
+    new Set(membersPage.items.map((m) => (m.id || '').trim()).filter(Boolean))
+  );
+
+  if (expectedDeviceObjectIds && expectedDeviceObjectIds.length > 0) {
+    const memberSet = new Set(verifiedMemberIds);
+    const missingIds = expectedDeviceObjectIds.filter((id) => !memberSet.has(id));
+    if (missingIds.length > 0) {
+      throw new GraphApiError(
+        `WUfB deployment ${deploymentId} audience verification failed: ${missingIds.length} expected device object ID(s) missing (${missingIds.slice(0, 3).join(', ')}).`,
+        502,
+        'GRAPH_VERIFICATION_FAILED'
+      );
+    }
+  } else if (verifiedMemberIds.length === 0) {
+    throw new GraphApiError(
+      `WUfB deployment ${deploymentId} has zero verified audience members on Graph.`,
+      502,
+      'GRAPH_VERIFICATION_FAILED'
+    );
+  }
+
+  const exclusionsPage = await graphClient.fetchAllPages<{ id?: string }>(
+    `/admin/windows/updates/deployments/${encodeURIComponent(deploymentId)}/audience/exclusions`,
+    10,
+    { apiVersion: 'beta' }
+  );
+  const excludedMemberIds = Array.from(
+    new Set(exclusionsPage.items.map((e) => (e.id || '').trim()).filter(Boolean))
+  );
+
+  if (expectedDeviceObjectIds && expectedDeviceObjectIds.length > 0) {
+    const excludedSet = new Set(excludedMemberIds);
+    const blockedTargets = expectedDeviceObjectIds.filter((id) => excludedSet.has(id));
+    if (blockedTargets.length > 0) {
+      throw new GraphApiError(
+        `WUfB deployment ${deploymentId} audience conflict: ${blockedTargets.length} targeted device(s) also appear in audience exclusions.`,
+        502,
+        'GRAPH_VERIFICATION_FAILED'
+      );
+    }
+  }
+
+  let lifecycleState: WufbDeploymentLifecycleState = 'Verified';
+  if (rawState === 'offering') {
+    lifecycleState = 'Offering';
+  } else if (rawState === 'completed' || rawState === 'succeeded') {
+    lifecycleState = 'Succeeded';
+  }
+
+  return {
+    deploymentId,
+    catalogEntryId: actualCatalogId,
+    catalogType: actualCatalogType,
+    lifecycleState,
+    verifiedMemberIds,
+    excludedMemberIds,
+  };
 }
 
 export async function executePolicyChangeOnGraph(
@@ -427,62 +758,29 @@ export async function executePolicyChangeOnGraph(
           ? '#microsoft.graph.windowsUpdates.qualityUpdateCatalogEntry'
           : '#microsoft.graph.windowsUpdates.featureUpdateCatalogEntry';
 
-      let catalogEntryId =
-        typeof values.catalogEntryId === 'string' && values.catalogEntryId.trim()
-          ? values.catalogEntryId.trim()
-          : '';
+      const catalogEntryId = await resolveAndVerifyWufbCatalogEntry(cr, values, expectedCatalogType);
 
-      if (!catalogEntryId) {
-        const searchTerms = [
-          typeof values.kbArticle === 'string' ? values.kbArticle : '',
-          typeof values.targetVersion === 'string' ? values.targetVersion : '',
-          typeof values.releaseId === 'string' ? values.releaseId : '',
-          cr.targetPolicyName,
-        ]
-          .map((t) => t.trim().toLowerCase())
-          .filter(Boolean);
+      // R6.1: Strictly resolve Entra Device Object IDs (`id`), NEVER registration/hardware `deviceId`
+      const memberDevices = await graphClient.fetchAllPages<{ id?: string; deviceId?: string }>(
+        `/groups/${encodeURIComponent(targetAudienceGroupId)}/transitiveMembers/microsoft.graph.device?$select=id`,
+        10
+      );
 
-        const catalogPage = await graphClient.fetchAllPages<{
-          id?: string;
-          displayName?: string;
-          '@odata.type'?: string;
-        }>('/admin/windows/updates/catalog/entries', 5, { apiVersion: 'beta' });
-
-        const matchedEntry = catalogPage.items.find((entry) => {
-          if (!entry.id) return false;
-          if (entry['@odata.type'] && entry['@odata.type'] !== expectedCatalogType) {
-            return false;
-          }
-          const haystack = `${entry.id} ${entry.displayName || ''}`.toLowerCase();
-          return searchTerms.some((term) => haystack.includes(term));
-        });
-        catalogEntryId = matchedEntry?.id?.trim() || '';
-      }
-
-      if (!catalogEntryId) {
+      if (memberDevices.items.some((d) => typeof d.id !== 'string' || !d.id.trim())) {
         throw new GraphApiError(
-          `Unable to resolve a verified Microsoft Update Catalog Entry ID for "${cr.targetPolicyName}". Supply catalogEntryId or ensure the update exists in /beta/admin/windows/updates/catalog/entries.`,
+          `Target Entra audience group "${targetAudienceGroupId}" returned device member(s) missing Microsoft Entra Object ID ("id"); refusing to fall back to hardware deviceId.`,
           422,
-          'CATALOG_ENTRY_NOT_RESOLVED'
+          'DEPLOYMENT_AUDIENCE_INVALID_IDENTIFIER'
         );
       }
 
-      // Resolve Entra device IDs from target security group (including nested groups) for audience targeting
-      const memberDevices = await graphClient.fetchAllPages<{ id?: string; deviceId?: string }>(
-        `/groups/${encodeURIComponent(targetAudienceGroupId)}/transitiveMembers/microsoft.graph.device?$select=id,deviceId`,
-        10
-      );
-      const azureAdDeviceIds = Array.from(
-        new Set(
-          memberDevices.items
-            .map((d) => (d.deviceId || d.id || '').trim())
-            .filter(Boolean)
-        )
+      const entraDeviceObjectIds = Array.from(
+        new Set(memberDevices.items.map((d) => String(d.id).trim()).filter(Boolean))
       );
 
-      if (azureAdDeviceIds.length === 0) {
+      if (entraDeviceObjectIds.length === 0) {
         throw new GraphApiError(
-          `Target Entra audience group "${targetAudienceGroupId}" contains zero Azure AD device IDs to target.`,
+          `Target Entra audience group "${targetAudienceGroupId}" contains zero Microsoft Entra device object IDs to target.`,
           422,
           'DEPLOYMENT_AUDIENCE_EMPTY'
         );
@@ -516,6 +814,7 @@ export async function executePolicyChangeOnGraph(
         );
       }
 
+      let lifecycleState: WufbDeploymentLifecycleState = 'Created';
       try {
         await graphClient.request(
           `/admin/windows/updates/deployments/${encodeURIComponent(deploymentId)}/audience/updateAudienceById`,
@@ -523,40 +822,55 @@ export async function executePolicyChangeOnGraph(
             method: 'POST',
             apiVersion: 'beta',
             body: {
-              memberEntityType: 'microsoft.graph.windowsUpdates.azureADDevice',
-              addMembers: azureAdDeviceIds,
+              memberEntityType: '#microsoft.graph.windowsUpdates.azureADDevice',
+              addMembers: entraDeviceObjectIds,
             },
           }
         );
+        lifecycleState = 'Audience Assigned';
 
-        await verifyWithConsistencyRetry(async () => {
-          const verifiedDep = await graphClient.request<{
-            id?: string;
-            content?: { catalogEntry?: { id?: string } };
-          }>(`/admin/windows/updates/deployments/${encodeURIComponent(deploymentId)}`, {
-            apiVersion: 'beta',
-          });
-          if (!verifiedDep || verifiedDep.id !== deploymentId) {
-            throw new GraphApiError(
-              `Graph read-back verification failed for WUfB deployment ${deploymentId}.`,
-              502,
-              'GRAPH_VERIFICATION_FAILED'
-            );
-          }
-        });
+        const verificationResult = await verifyWithConsistencyRetry(() =>
+          verifyWufbDeploymentAndAudience({
+            deploymentId,
+            expectedCatalogEntryId: catalogEntryId,
+            expectedCatalogType,
+            expectedDeviceObjectIds: entraDeviceObjectIds,
+          })
+        );
+
+        lifecycleState = verificationResult.lifecycleState;
       } catch (postCreateErr) {
+        let compensated = false;
         try {
           await graphClient.request(`/admin/windows/updates/deployments/${encodeURIComponent(deploymentId)}`, {
             method: 'DELETE',
             apiVersion: 'beta',
           });
+          compensated = true;
         } catch {
-          // Best-effort cleanup of untargeted deployment
+          compensated = false;
         }
+        await repository
+          .recordSystemEvent(
+            compensated ? 'warning' : 'error',
+            'graph-deploy-compensation',
+            compensated
+              ? `Rolled back WUfB deployment ${deploymentId} after audience assignment or read-back verification failure.`
+              : `Failed to roll back partial WUfB deployment ${deploymentId}; manual cleanup in Microsoft Graph WUfB DS is required.`,
+            {
+              changeRequestId: cr.id,
+              deploymentId,
+              catalogEntryId,
+              expectedDeviceCount: entraDeviceObjectIds.length,
+              compensated,
+              lifecycleState,
+            }
+          )
+          .catch(() => undefined);
         throw postCreateErr;
       }
 
-      const details = `Deployed & verified WUfB DS ${cr.changeType} "${cr.targetPolicyName}" (deployment ${deploymentId}, catalog ${catalogEntryId}, ${azureAdDeviceIds.length} targeted devices) via Microsoft Graph Beta.`;
+      const details = `Created, assigned audience & verified WUfB DS ${cr.changeType} "${cr.targetPolicyName}" (deployment ${deploymentId}, catalog ${catalogEntryId}, ${entraDeviceObjectIds.length} Entra device object IDs, state=${lifecycleState}) via Microsoft Graph Beta.`;
       await repository.recordPolicyDeployment({
         changeRequestId: cr.id,
         policyId: deploymentId,
@@ -570,6 +884,8 @@ export async function executePolicyChangeOnGraph(
         verifiedOnGraph: true,
         outcome: 'Succeeded',
         graphPolicyId: deploymentId,
+        deploymentLifecycleState: lifecycleState,
+        audienceVerified: true,
         details,
       };
     }

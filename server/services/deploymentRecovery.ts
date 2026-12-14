@@ -12,7 +12,10 @@ import type {
 } from '../types.ts';
 import { getGraphIntegrationStatus } from './graphAdapter.ts';
 import { GraphApiError, graphClient } from './graphClient.ts';
-import type { GraphExecutionResult } from './graphDeployer.ts';
+import {
+  type GraphExecutionResult,
+  verifyWufbDeploymentAndAudience,
+} from './graphDeployer.ts';
 
 export interface LockLeaseOptions {
   lockOwner?: string;
@@ -534,24 +537,33 @@ async function probeDeployOnGraphReadOnly(cr: PolicyChangeRequest): Promise<{
   if (cr.changeType === 'Create Feature Policy' || cr.changeType === 'Create Quality Policy') {
     if (cr.graphPolicyId) {
       try {
-        const dep = await graphClient.request<{ id?: string }>(
-          `/admin/windows/updates/deployments/${encodeURIComponent(cr.graphPolicyId)}`,
-          { apiVersion: 'beta' }
-        );
-        if (dep?.id === cr.graphPolicyId) {
-          return {
-            applied: true,
-            graphPolicyId: dep.id,
-            reason: `Confirmed WUfB deployment ${dep.id} exists on Microsoft Graph; completing local state.`,
-          };
-        }
+        const expectedCatalogType =
+          cr.changeType === 'Create Quality Policy'
+            ? '#microsoft.graph.windowsUpdates.qualityUpdateCatalogEntry'
+            : '#microsoft.graph.windowsUpdates.featureUpdateCatalogEntry';
+        const expectedCatalogId =
+          typeof cr.payload.catalogEntryId === 'string' && cr.payload.catalogEntryId.trim()
+            ? cr.payload.catalogEntryId.trim()
+            : undefined;
+        const verified = await verifyWufbDeploymentAndAudience({
+          deploymentId: cr.graphPolicyId,
+          expectedCatalogEntryId: expectedCatalogId,
+          expectedCatalogType,
+        });
+        return {
+          applied: true,
+          graphPolicyId: verified.deploymentId,
+          reason: `Confirmed WUfB deployment ${verified.deploymentId} (catalog ${verified.catalogEntryId || 'verified'}, ${verified.verifiedMemberIds.length} audience devices, state=${verified.lifecycleState}) on Microsoft Graph; completing local state.`,
+        };
       } catch (err) {
-        if (!(err instanceof GraphApiError && err.status === 404)) throw err;
+        if (!(err instanceof GraphApiError && (err.status === 404 || err.graphCode === 'GRAPH_VERIFICATION_FAILED'))) {
+          throw err;
+        }
       }
     }
     return {
       applied: false,
-      reason: `WUfB deployment "${cr.targetPolicyName}" could not be verified on Graph; safe to retry.`,
+      reason: `WUfB deployment "${cr.targetPolicyName}" could not verify both deployment content and assigned audience on Graph; safe to retry.`,
     };
   }
 

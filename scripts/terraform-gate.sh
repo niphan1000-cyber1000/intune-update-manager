@@ -63,6 +63,9 @@ else
       ["Private DNS zone for ACR", /privatelink\.azurecr\.io/],
       ["Private Endpoint for ACR", /resource\s+"azurerm_private_endpoint"\s+"acr"[\s\S]*subresource_names\s*=\s*\["registry"\]/],
       ["Private CI runner VNet subnet", /resource\s+"azurerm_subnet"\s+"ci_runner"/],
+      ["Internal-only ingress secure default", /variable\s+"internal_only_ingress"[\s\S]*default\s*=\s*true/],
+      ["WAF edge verification gate variable", /variable\s+"waf_edge_protected"[\s\S]*default\s*=\s*false/],
+      ["Production external ingress precondition", /var\.environment\s*!=\s*"production"\s*\|\|\s*var\.internal_only_ingress\s*\|\|\s*var\.waf_edge_protected/],
     ];
     for (const [label, re] of checks) {
       if (!re.test(combined)) throw new Error("Missing Terraform baseline rule: " + label);

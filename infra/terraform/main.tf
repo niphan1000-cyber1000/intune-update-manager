@@ -555,6 +555,13 @@ resource "azurerm_container_app" "app" {
     }
   }
 
+  lifecycle {
+    precondition {
+      condition     = var.environment != "production" || var.internal_only_ingress || var.waf_edge_protected
+      error_message = "Production deployments must keep internal_only_ingress = true unless waf_edge_protected = true (Azure Front Door / App Gateway WAF verified)."
+    }
+  }
+
   depends_on = [
     azurerm_role_assignment.app_kv_secrets_user,
     azurerm_role_assignment.app_acr_pull,

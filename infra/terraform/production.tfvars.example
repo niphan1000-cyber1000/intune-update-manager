@@ -1,0 +1,15 @@
+# Example Production Variables for Intune Update Manager
+# Usage: terraform apply -var-file=production.tfvars -var="container_image=..."
+# Never commit actual *.tfvars containing secrets or client IDs.
+
+environment                  = "production"
+azure_location               = "southeastasia"
+resource_suffix              = "prd01"
+app_url                      = "https://intune-um.contoso.com"
+allow_public_postgres_access = false
+
+# Mandatory Fail-Closed Production Ingress Policy:
+# Terraform lifecycle precondition blocks internal_only_ingress = false in production
+# unless waf_edge_protected = true (Azure Front Door Premium WAF / App Gateway WAF verified).
+internal_only_ingress = true
+waf_edge_protected    = false

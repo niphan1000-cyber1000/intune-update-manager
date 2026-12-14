@@ -1,0 +1,14 @@
+# Example Staging Variables for Intune Update Manager
+# Usage: terraform apply -var-file=staging.tfvars -var="container_image=..."
+# Never commit actual *.tfvars containing secrets or client IDs.
+
+environment                  = "staging"
+azure_location               = "southeastasia"
+resource_suffix              = "stg01"
+app_url                      = "https://staging-intune-um.example.com"
+allow_public_postgres_access = false
+
+# Keep internal_only_ingress = true when staging tests run inside VNet or behind Front Door.
+# Staging only allows temporary external evaluation when WAF is not yet attached:
+internal_only_ingress = true
+waf_edge_protected    = false

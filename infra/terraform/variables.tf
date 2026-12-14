@@ -111,7 +111,13 @@ variable "ci_runner_subnet_prefix" {
 }
 
 variable "internal_only_ingress" {
-  description = "Set true to restrict Container Apps Environment ingress to VNet-internal traffic only (behind Front Door / App Gateway)"
+  description = "Restrict Container Apps Environment ingress to VNet-internal traffic only (mandatory true in production until WAF edge protection is verified)"
+  type        = bool
+  default     = true
+}
+
+variable "waf_edge_protected" {
+  description = "Set true only after Azure Front Door Premium WAF or Application Gateway WAF is actively fronting Container Apps ingress"
   type        = bool
   default     = false
 }

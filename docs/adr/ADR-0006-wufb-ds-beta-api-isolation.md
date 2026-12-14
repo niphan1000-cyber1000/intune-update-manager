@@ -18,5 +18,6 @@ Sending WUfB DS requests to `/v1.0` results in `404 Resource Not Found`, while s
 
 ## Consequences
 - Intune Update Rings and Device Inventory remain strictly on supported Microsoft Graph v1.0 endpoints.
-- Organizations that forbid Graph Beta APIs in production can leave `ENABLE_WUFB_DS_BETA=false` without affecting Intune Update Ring governance or device compliance tracking.
-- Teams opting into `ENABLE_WUFB_DS_BETA=true` explicitly accept Microsoft Graph Beta SLA caveats until Microsoft promotes `/admin/windows/updates/*` to v1.0.
+- **Enterprise Architecture vs. Microsoft Supportability:** Even with an enterprise-grade application architecture, unit tests, and staging drills, Microsoft does **not** grant full production support/SLA guarantees or breaking-change immunity to `/beta` APIs (`ENABLE_WUFB_DS_BETA`).
+- Organizations that forbid Graph Beta APIs in production must keep `ENABLE_WUFB_DS_BETA=false` (the production default) until formal risk register approval is granted or Microsoft promotes `/admin/windows/updates/*` to v1.0.
+- Teams opting into `ENABLE_WUFB_DS_BETA=true` must also pass all WUfB contract & audience verification gates defined in **ADR-0007**.

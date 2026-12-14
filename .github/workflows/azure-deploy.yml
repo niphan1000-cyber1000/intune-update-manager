@@ -36,8 +36,8 @@ jobs:
       - name: Install dependencies (Bun lockfile)
         run: bun install --frozen-lockfile
 
-      - name: Run full production release quality gate
-        run: bash scripts/production-gate.sh --skip-audit
+      - name: Run full production release quality gate (with dependency audit)
+        run: bash scripts/production-gate.sh
 
   deploy-azure:
     needs: quality-gate
@@ -147,9 +147,15 @@ jobs:
             --resource-group "${RESOURCE_GROUP}" \
             --image "${ACR_NAME}.azurecr.io/intune-update-manager:${IMAGE_TAG}"
 
-      - name: Post-deploy readiness & monitoring smoke check
+      - name: Post-deploy readiness & Entra OIDC smoke check
         env:
           APP_URL: ${{ vars.APP_URL }}
         run: |
           curl -fsSL --retry 6 --retry-delay 5 "${APP_URL}/api/health/live"
           curl -fsSL --retry 6 --retry-delay 5 "${APP_URL}/api/health/ready"
+          OIDC_STATUS=$(curl -sS -o /dev/null -w '%{http_code}' --max-redirs 0 "${APP_URL}/api/auth/entra/login" || true)
+          echo "Entra OIDC login endpoint status: ${OIDC_STATUS}"
+          if [ "${OIDC_STATUS}" != "302" ]; then
+            echo "ERROR: Expected HTTP 302 redirect from /api/auth/entra/login to Microsoft Entra ID (got ${OIDC_STATUS})." >&2
+            exit 1
+          fi
