@@ -9,8 +9,23 @@ output "vnet_id" {
 }
 
 output "acr_login_server" {
-  description = "Azure Container Registry login server (Managed Identity AcrPull enabled)"
+  description = "Azure Container Registry login server (Private Endpoint + Managed Identity AcrPull enabled)"
   value       = azurerm_container_registry.acr.login_server
+}
+
+output "acr_private_endpoint_id" {
+  description = "Private Endpoint ID securing Azure Container Registry inside snet-private-endpoints"
+  value       = azurerm_private_endpoint.acr.id
+}
+
+output "acr_private_dns_zone" {
+  description = "Private DNS zone resolving Private ACR inside the VNet"
+  value       = azurerm_private_dns_zone.acr.name
+}
+
+output "ci_runner_subnet_id" {
+  description = "Subnet ID designated for VNet-integrated CI/CD runners pushing to Private ACR"
+  value       = azurerm_subnet.ci_runner.id
 }
 
 output "postgres_server_fqdn" {

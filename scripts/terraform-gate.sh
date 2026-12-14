@@ -57,6 +57,12 @@ else
       ["Break-Glass Key Vault Secret", /break-glass-passphrase/],
       ["Terraform Azure Remote Backend", /backend\s+"azurerm"/],
       ["Terraform Remote Backend Entra RBAC", /use_azuread_auth\s*=\s*true/],
+      ["Private ACR Premium SKU", /resource\s+"azurerm_container_registry"\s+"acr"[\s\S]*sku\s*=\s*"Premium"/],
+      ["Private ACR public access disabled", /resource\s+"azurerm_container_registry"\s+"acr"[\s\S]*public_network_access_enabled\s*=\s*false/],
+      ["Private ACR data endpoint enabled", /resource\s+"azurerm_container_registry"\s+"acr"[\s\S]*data_endpoint_enabled\s*=\s*true/],
+      ["Private DNS zone for ACR", /privatelink\.azurecr\.io/],
+      ["Private Endpoint for ACR", /resource\s+"azurerm_private_endpoint"\s+"acr"[\s\S]*subresource_names\s*=\s*\["registry"\]/],
+      ["Private CI runner VNet subnet", /resource\s+"azurerm_subnet"\s+"ci_runner"/],
     ];
     for (const [label, re] of checks) {
       if (!re.test(combined)) throw new Error("Missing Terraform baseline rule: " + label);

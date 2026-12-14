@@ -99,9 +99,15 @@ variable "postgres_subnet_prefix" {
 }
 
 variable "private_endpoints_subnet_prefix" {
-  description = "Subnet CIDR for Azure Key Vault and DR Storage Private Endpoints"
+  description = "Subnet CIDR for Azure Key Vault, ACR, and DR Storage Private Endpoints"
   type        = string
   default     = "10.40.3.0/24"
+}
+
+variable "ci_runner_subnet_prefix" {
+  description = "Subnet CIDR for VNet-integrated CI/CD runner or ACR Agent Pool pushing container images to Private ACR"
+  type        = string
+  default     = "10.40.4.0/24"
 }
 
 variable "internal_only_ingress" {

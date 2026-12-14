@@ -173,3 +173,14 @@ When Azure Container Apps issues a `SIGTERM`:
    - `sensitive = true` in Terraform variables/outputs only masks CLI stdout — secrets still exist inside state JSON. Never commit `*.tfstate`, `*.tfstate.*`, `*.tfplan`, `*.tfvars`, or `backend.hcl` (enforced by `.gitignore` and `scripts/security-scan.sh`).
    - Initialize remote state via `terraform init -backend-config=backend.hcl` (seeded from `infra/terraform/backend.hcl.example`) and rotate any Key Vault secret externally if state access is ever broadened.
 
+---
+
+## 9. Private Azure Container Registry & VNet Build/Push/Pull Path (R5.3.3)
+
+1. **Zero Public Ingress on ACR:**
+   - `azurerm_container_registry.acr` uses `sku = "Premium"` with `public_network_access_enabled = false`, `admin_enabled = false`, `anonymous_pull_enabled = false`, `data_endpoint_enabled = true`, and `network_rule_bypass_option = "AzureServices"`.
+   - Runtime pulls from `ca-intune-um-*` and `caj-intune-um-migrate-*` occur inside `snet-container-apps` over `pe-acr-intune-um-*` (`snet-private-endpoints`) and `privatelink.azurecr.io` using User-Assigned Managed Identity (`AcrPull`).
+2. **CI/CD Build & Push Path (`deploy-azure`):**
+   - Image builds and pushes execute on a VNet-connected runner inside `snet-ci-runner` (configured via GitHub Actions `vars.AZURE_PRIVATE_RUNNER`, defaulting to `self-hosted`).
+   - Before `az acr login` and `docker push`, `.github/workflows/azure-deploy.yml` explicitly verifies `publicNetworkAccess == "Disabled"` and checks that `${ACR_NAME}.azurecr.io` resolves to an RFC 1918 Private Endpoint IP rather than a public endpoint.
+
