@@ -189,8 +189,8 @@ function parseNumericArg(flag: string): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-const isEntryFile =
-  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
+// Match on the file name: esbuild merges modules into server.mjs, where an import.meta.url comparison is true for all of them.
+const isEntryFile = /^drVerify\.(ts|js)$/.test(path.basename(process.argv[1] || ''));
 if (isEntryFile) {
   verifyRestoredDatabase({
     maxRpoMinutes: parseNumericArg('--max-rpo-minutes'),

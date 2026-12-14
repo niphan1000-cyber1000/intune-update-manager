@@ -1499,8 +1499,7 @@ apiRouter.post(
           status: 200 as const,
           body: { changeRequest: nextCr, meta: await buildMeta() },
         };
-      },
-      { lockOwner: req.correlationId }
+      }
     );
 
     if (!lease.acquired) {
@@ -1686,8 +1685,7 @@ apiRouter.post(
           status: 200 as const,
           body: { changeRequest: nextCr, breakGlassEvent, meta: await buildMeta() },
         };
-      },
-      { lockOwner: req.correlationId }
+      }
     );
 
     if (!lease.acquired) {
@@ -1992,8 +1990,7 @@ apiRouter.post(
             },
           };
         }
-      },
-      { lockOwner: req.correlationId }
+      }
     );
 
     if (!lease.acquired) {
@@ -2217,8 +2214,7 @@ apiRouter.post(
             },
           };
         }
-      },
-      { lockOwner: req.correlationId }
+      }
     );
 
     if (!lease.acquired) {
@@ -2270,8 +2266,7 @@ apiRouter.post(
             sourceIp: getTrustedClientIp(req),
           },
           req.correlationId
-        ),
-      { lockOwner: req.correlationId }
+        )
     );
 
     if (!lease.acquired) {

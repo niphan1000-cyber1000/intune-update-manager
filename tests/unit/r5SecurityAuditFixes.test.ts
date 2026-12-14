@@ -180,7 +180,7 @@ describe('R5.4 Security Audit Remediation Suite', () => {
     expect(Array.isArray(adminRes.body.members)).toBe(true);
   });
 
-  it('verifies security-scan.sh private key scanner fails non-zero when a PEM private key marker exists', () => {
+  it.skipIf(process.platform === 'win32')('verifies security-scan.sh private key scanner fails non-zero when a PEM private key marker exists', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ium-secscan-'));
     tempDirs.push(tmpRoot);
 
