@@ -13,6 +13,7 @@ import {
   Sliders,
 } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
+import { useEscapeKey } from '../hooks/useEscapeKey';
 import type {
   AdminRole,
   DataSourceMode,
@@ -68,6 +69,8 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
   const [breakGlassError, setBreakGlassError] = useState<string | null>(null);
 
   // Create Ring Form state
+  useEscapeKey(breakGlassTarget !== null, () => setBreakGlassTarget(null));
+
   const [showCreateRing, setShowCreateRing] = useState(false);
   const [ringForm, setRingForm] = useState({
     name: '',

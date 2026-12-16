@@ -66,6 +66,7 @@ import { getSyncStatusSummary, runGraphSync } from '../services/syncWorker.ts';
 import { getTelemetrySnapshot } from '../services/telemetry.ts';
 import { buildXlsxBuffer } from '../services/xlsxBuilder.ts';
 import type {
+  ManagedWindowsDevice,
   AdminRole,
   AuditLogEntry,
   BreakGlassEvent,
@@ -871,39 +872,26 @@ apiRouter.get('/dashboard/overview', requireAuth, async (_req: AuthenticatedRequ
    DEVICE INVENTORY
    =========================== */
 
+/** Shared by the device list and the inventory export so both always return the same rows. */
+function filterDevices(devices: ManagedWindowsDevice[], query: Request['query']): ManagedWindowsDevice[] {
+  const value = (key: string) => (typeof query[key] === 'string' ? (query[key] as string) : 'all');
+  const search = typeof query.search === 'string' ? query.search.trim().toLowerCase() : '';
+  return devices.filter(
+    (d) =>
+      (!search ||
+        [d.deviceName, d.deviceId, d.assignedUser, d.userPrincipalName, d.department, d.osBuild].some((field) =>
+          field.toLowerCase().includes(search)
+        )) &&
+      (value('updateStatus') === 'all' || d.updateStatus === value('updateStatus')) &&
+      (value('complianceStatus') === 'all' || d.complianceStatus === value('complianceStatus')) &&
+      (value('deploymentGroup') === 'all' || d.deploymentGroup === value('deploymentGroup')) &&
+      (value('osVersion') === 'all' || d.windowsVersion === value('osVersion'))
+  );
+}
+
 apiRouter.get('/devices', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
-  const updateStatus = typeof req.query.updateStatus === 'string' ? req.query.updateStatus : 'all';
-  const complianceStatus = typeof req.query.complianceStatus === 'string' ? req.query.complianceStatus : 'all';
-  const deploymentGroup = typeof req.query.deploymentGroup === 'string' ? req.query.deploymentGroup : 'all';
-  const osVersion = typeof req.query.osVersion === 'string' ? req.query.osVersion : 'all';
-
   const allDevices = await repository.listDevices();
-  let filtered = allDevices;
-
-  if (search) {
-    filtered = filtered.filter(
-      (d) =>
-        d.deviceName.toLowerCase().includes(search) ||
-        d.deviceId.toLowerCase().includes(search) ||
-        d.assignedUser.toLowerCase().includes(search) ||
-        d.userPrincipalName.toLowerCase().includes(search) ||
-        d.department.toLowerCase().includes(search) ||
-        d.osBuild.toLowerCase().includes(search)
-    );
-  }
-  if (updateStatus !== 'all') {
-    filtered = filtered.filter((d) => d.updateStatus === updateStatus);
-  }
-  if (complianceStatus !== 'all') {
-    filtered = filtered.filter((d) => d.complianceStatus === complianceStatus);
-  }
-  if (deploymentGroup !== 'all') {
-    filtered = filtered.filter((d) => d.deploymentGroup === deploymentGroup);
-  }
-  if (osVersion !== 'all') {
-    filtered = filtered.filter((d) => d.windowsVersion === osVersion);
-  }
+  const filtered = filterDevices(allDevices, req.query);
 
   res.json({
     devices: filtered,
@@ -2440,7 +2428,7 @@ apiRouter.get('/compliance', requireAuth, async (_req: AuthenticatedRequest, res
 
 async function buildReportRows(
   reportType: string,
-  filters?: { deploymentGroup?: string; updateStatus?: string }
+  query: Request['query'] = {}
 ): Promise<{ title: string; rows: Record<string, string | number>[] }> {
   if (reportType === 'audit') {
     const logs = await repository.listAuditLogs();
@@ -2462,13 +2450,7 @@ async function buildReportRows(
     };
   }
 
-  let devices = await repository.listDevices();
-  if (filters?.deploymentGroup && filters.deploymentGroup !== 'all') {
-    devices = devices.filter((d) => d.deploymentGroup === filters.deploymentGroup);
-  }
-  if (filters?.updateStatus && filters.updateStatus !== 'all') {
-    devices = devices.filter((d) => d.updateStatus === filters.updateStatus);
-  }
+  const devices = filterDevices(await repository.listDevices(), query);
 
   switch (reportType) {
     case 'failed':
@@ -2525,10 +2507,11 @@ async function buildReportRows(
           }))
         ),
       };
+    case 'inventory':
     case 'compliance':
     default:
       return {
-        title: 'Update_Compliance_Report',
+        title: reportType === 'inventory' ? 'Device_Inventory_Report' : 'Update_Compliance_Report',
         rows: devices.map((d) => ({
           'Device Name': d.deviceName,
           'Intune Device ID': d.deviceId,
@@ -2561,18 +2544,14 @@ export function escapeCsvCell(value: string | number): string {
 
 apiRouter.get('/reports/preview', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const type = typeof req.query.type === 'string' ? req.query.type : 'compliance';
-  const deploymentGroup = typeof req.query.deploymentGroup === 'string' ? req.query.deploymentGroup : 'all';
-  const updateStatus = typeof req.query.updateStatus === 'string' ? req.query.updateStatus : 'all';
-  const { title, rows } = await buildReportRows(type, { deploymentGroup, updateStatus });
+  const { title, rows } = await buildReportRows(type, req.query);
   res.json({ title, type, totalRows: rows.length, rows, meta: await buildMeta() });
 });
 
 apiRouter.get('/reports/export', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const type = typeof req.query.type === 'string' ? req.query.type : 'compliance';
   const format = req.query.format === 'xlsx' ? 'xlsx' : 'csv';
-  const deploymentGroup = typeof req.query.deploymentGroup === 'string' ? req.query.deploymentGroup : 'all';
-  const updateStatus = typeof req.query.updateStatus === 'string' ? req.query.updateStatus : 'all';
-  const { title, rows } = await buildReportRows(type, { deploymentGroup, updateStatus });
+  const { title, rows } = await buildReportRows(type, req.query);
   const dateStamp = new Date().toISOString().slice(0, 10);
   const safeFilename = `${title}_${dateStamp}`;
 

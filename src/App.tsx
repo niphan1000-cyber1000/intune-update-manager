@@ -52,6 +52,12 @@ const MODULE_LABELS: Record<NavModule, { title: string; section: string }> = {
   admin: { title: 'Administration', section: 'Operations' },
 };
 
+/** The page is kept in location.hash so reload, Back and shared links work. */
+function moduleFromHash(): NavModule {
+  const name = window.location.hash.slice(1);
+  return Object.prototype.hasOwnProperty.call(MODULE_LABELS, name) ? (name as NavModule) : 'dashboard';
+}
+
 export function App() {
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     try {
@@ -62,7 +68,13 @@ export function App() {
   });
 
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  const [activeModule, setActiveModule] = useState<NavModule>('dashboard');
+  const [activeModule, setActiveModule] = useState<NavModule>(moduleFromHash);
+
+  useEffect(() => {
+    const onHashChange = () => setActiveModule(moduleFromHash());
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
   const [deviceFilterPreset, setDeviceFilterPreset] = useState<
     { updateStatus?: string; complianceStatus?: string; deploymentGroup?: string } | undefined
   >(undefined);
@@ -138,6 +150,7 @@ export function App() {
       setDeviceFilterPreset(presetFilter);
     }
     setActiveModule(target);
+    window.location.hash = target;
     setMobileNavOpen(false);
   };
 
@@ -432,7 +445,7 @@ export function App() {
           {activeModule === 'devices' && (
             <DeviceInventoryView
               initialFilters={deviceFilterPreset}
-              onExportCsv={() => apiClient.downloadReport('compliance', 'csv')}
+              onExportCsv={(filters) => apiClient.downloadReport('inventory', 'csv', filters)}
             />
           )}
 

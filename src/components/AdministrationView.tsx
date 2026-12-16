@@ -226,7 +226,7 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
             Administration &amp; Governance
@@ -236,7 +236,7 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
           </p>
         </div>
 
-        <div className="inline-flex items-center p-1 rounded bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-x-auto">
+        <div className="inline-flex flex-wrap self-start items-center p-1 rounded bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shrink-0">
           {(
             [
               { id: 'entra', label: 'Entra ID & Sync', icon: Cloud },
