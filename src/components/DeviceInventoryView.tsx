@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
+import { useEscapeKey } from '../hooks/useEscapeKey';
 import type { ManagedWindowsDevice } from '../../server/types';
 import { apiClient } from '../services/apiClient';
 import { ComplianceText, UpdateStatusText } from './StatusIndicator';
@@ -21,7 +22,7 @@ interface DeviceInventoryViewProps {
     complianceStatus?: string;
     deploymentGroup?: string;
   };
-  onExportCsv: () => void;
+  onExportCsv: (filters: Record<string, string>) => void;
 }
 
 export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
@@ -73,6 +74,8 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
     };
   }, [search, updateStatus, complianceStatus, deploymentGroup, osVersion]);
 
+  useEscapeKey(selectedDevice !== null, () => setSelectedDevice(null));
+
   const resetFilters = () => {
     setSearch('');
     setUpdateStatus('all');
@@ -103,7 +106,7 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
         </div>
         <button
           type="button"
-          onClick={onExportCsv}
+          onClick={() => onExportCsv({ search, updateStatus, complianceStatus, deploymentGroup, osVersion })}
           className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
         >
           <Download className="w-3.5 h-3.5" />
@@ -200,14 +203,16 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-xs font-medium text-slate-600 dark:text-slate-400">
-                  <th className="py-2.5 px-4 whitespace-nowrap">Device Name &amp; ID</th>
-                  <th className="py-2.5 px-4 whitespace-nowrap">Assigned User</th>
-                  <th className="py-2.5 px-4 whitespace-nowrap">Windows Edition / Version</th>
-                  <th className="py-2.5 px-4 whitespace-nowrap">Deployment Ring</th>
-                  <th className="py-2.5 px-4 whitespace-nowrap">Last Check-In</th>
-                  <th className="py-2.5 px-4 whitespace-nowrap">Update Status</th>
-                  <th className="py-2.5 px-4 whitespace-nowrap">Compliance</th>
-                  <th className="py-2.5 px-4 text-right whitespace-nowrap">Details</th>
+                  <th className="py-2.5 px-3 md:px-4 whitespace-nowrap">Device Name &amp; ID</th>
+                  <th className="hidden md:table-cell py-2.5 px-4 whitespace-nowrap">Assigned User</th>
+                  <th className="hidden md:table-cell py-2.5 px-4 whitespace-nowrap">Windows Edition / Version</th>
+                  <th className="hidden md:table-cell py-2.5 px-4 whitespace-nowrap">Deployment Ring</th>
+                  <th className="hidden md:table-cell py-2.5 px-4 whitespace-nowrap">Last Check-In</th>
+                  <th className="py-2.5 px-3 md:px-4 whitespace-nowrap">Update Status</th>
+                  <th className="hidden md:table-cell py-2.5 px-4 whitespace-nowrap">Compliance</th>
+                  <th className="py-2.5 px-2 md:px-4 text-right whitespace-nowrap">
+                    <span className="sr-only sm:not-sr-only">Details</span>
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
@@ -242,15 +247,16 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
                       onClick={() => setSelectedDevice(device)}
                       className="hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors"
                     >
-                      <td className="py-2.5 px-4 whitespace-nowrap">
+                      <td className="py-2.5 px-3 md:px-4 whitespace-nowrap">
                         <div className="font-medium text-slate-900 dark:text-slate-100">{device.deviceName}</div>
                         <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">{device.deviceId}</div>
+                        <div className="md:hidden text-[11px] text-slate-500 dark:text-slate-400">{device.assignedUser}</div>
                       </td>
-                      <td className="py-2.5 px-4 whitespace-nowrap">
+                      <td className="hidden md:table-cell py-2.5 px-4 whitespace-nowrap">
                         <div className="text-slate-900 dark:text-slate-100">{device.assignedUser}</div>
                         <div className="text-[11px] text-slate-500 dark:text-slate-400">{device.department}</div>
                       </td>
-                      <td className="py-2.5 px-4 whitespace-nowrap">
+                      <td className="hidden md:table-cell py-2.5 px-4 whitespace-nowrap">
                         <div className="text-slate-900 dark:text-slate-100">
                           {device.windowsEdition} &middot; {device.windowsVersion}
                         </div>
@@ -258,10 +264,10 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
                           Build {device.osBuild} (Target {device.targetVersion})
                         </div>
                       </td>
-                      <td className="py-2.5 px-4 whitespace-nowrap text-slate-700 dark:text-slate-300">
+                      <td className="hidden md:table-cell py-2.5 px-4 whitespace-nowrap text-slate-700 dark:text-slate-300">
                         {device.deploymentGroup}
                       </td>
-                      <td className="py-2.5 px-4 whitespace-nowrap font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                      <td className="hidden md:table-cell py-2.5 px-4 whitespace-nowrap font-mono tabular-nums text-slate-600 dark:text-slate-400">
                         {device.lastCheckIn ? (
                           <>
                             {new Date(device.lastCheckIn).toLocaleString('en-GB', {
@@ -280,7 +286,7 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
                           <span className="text-slate-400 dark:text-slate-500">Unknown</span>
                         )}
                       </td>
-                      <td className="py-2.5 px-4 whitespace-nowrap">
+                      <td className="py-2.5 px-3 md:px-4 whitespace-nowrap">
                         <UpdateStatusText value={device.updateStatus} />
                         {device.lastErrorCode && (
                           <div className="text-[11px] font-mono text-red-700 dark:text-red-400 mt-0.5">
@@ -288,12 +294,12 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
                           </div>
                         )}
                       </td>
-                      <td className="py-2.5 px-4 whitespace-nowrap">
+                      <td className="hidden md:table-cell py-2.5 px-4 whitespace-nowrap">
                         <ComplianceText value={device.complianceStatus} />
                       </td>
-                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                      <td className="py-2.5 px-2 md:px-4 text-right whitespace-nowrap">
                         <span className="inline-flex items-center gap-0.5 text-sky-700 dark:text-sky-400 font-medium">
-                          Inspect
+                          <span className="hidden sm:inline">Inspect</span>
                           <ChevronRight className="w-3.5 h-3.5" />
                         </span>
                       </td>

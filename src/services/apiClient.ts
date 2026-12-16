@@ -439,13 +439,17 @@ export const apiClient = {
     return requestJson(`/api/reports/preview?type=${encodeURIComponent(type)}`);
   },
 
-  async downloadReport(type: string, format: 'csv' | 'xlsx'): Promise<string> {
+  async downloadReport(
+    type: string,
+    format: 'csv' | 'xlsx',
+    filters: Record<string, string> = {}
+  ): Promise<string> {
     const headers = new Headers();
     if (inMemoryAuthToken) {
       headers.set('Authorization', `Bearer ${inMemoryAuthToken}`);
     }
     const response = await fetch(
-      `/api/reports/export?type=${encodeURIComponent(type)}&format=${encodeURIComponent(format)}`,
+      `/api/reports/export?${new URLSearchParams({ ...filters, type, format })}`,
       { headers, credentials: 'same-origin' }
     );
     if (!response.ok) {

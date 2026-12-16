@@ -1,5 +1,6 @@
 import { AlertTriangle, Lock, X } from 'lucide-react';
 import React, { useState } from 'react';
+import { useEscapeKey } from '../hooks/useEscapeKey';
 
 interface ConfirmActionModalProps {
   open: boolean;
@@ -27,6 +28,8 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
   onConfirm,
 }) => {
   const [acknowledged, setAcknowledged] = useState(false);
+
+  useEscapeKey(open && !loading, onCancel);
 
   if (!open) return null;
 
