@@ -1306,6 +1306,19 @@ apiRouter.post(
       return;
     }
 
+    if (parsed.changeType === 'Modify Update Ring') {
+      const ringPayload = updateRingSchema.omit({ confirmed: true }).strict().safeParse(parsed.payload);
+      if (!ringPayload.success || Object.keys(ringPayload.data).length === 0) {
+        res.status(400).json({
+          error: ringPayload.success
+            ? 'Modify Update Ring needs at least one setting to change.'
+            : `Invalid ring settings: ${ringPayload.error.issues.map((i) => `${i.path.join('.') || 'payload'} ${i.message}`).join('; ')}`,
+          code: 'INVALID_RING_PAYLOAD',
+        });
+        return;
+      }
+    }
+
     const [groups, featurePolicies, updateRings] = await Promise.all([
       repository.listDeploymentGroups(),
       repository.listFeaturePolicies(),
