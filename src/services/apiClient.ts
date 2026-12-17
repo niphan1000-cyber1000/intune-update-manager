@@ -285,13 +285,31 @@ export const apiClient = {
     complianceStatus?: string;
     deploymentGroup?: string;
     osVersion?: string;
-  }): Promise<{ devices: ManagedWindowsDevice[]; totalCount: number; filteredCount: number; meta: ApiMeta }> {
+    sort?: string;
+    dir?: 'asc' | 'desc';
+    page?: number;
+    pageSize?: number;
+  }): Promise<{
+    devices: ManagedWindowsDevice[];
+    totalCount: number;
+    filteredCount: number;
+    page: number;
+    pageSize: number;
+    totalPages: number;
+    meta: ApiMeta;
+  }> {
     const qs = new URLSearchParams();
     if (params?.search) qs.set('search', params.search);
     if (params?.updateStatus && params.updateStatus !== 'all') qs.set('updateStatus', params.updateStatus);
     if (params?.complianceStatus && params.complianceStatus !== 'all') qs.set('complianceStatus', params.complianceStatus);
     if (params?.deploymentGroup && params.deploymentGroup !== 'all') qs.set('deploymentGroup', params.deploymentGroup);
     if (params?.osVersion && params.osVersion !== 'all') qs.set('osVersion', params.osVersion);
+    if (params?.sort) {
+      qs.set('sort', params.sort);
+      qs.set('dir', params.dir ?? 'asc');
+    }
+    if (params?.page) qs.set('page', String(params.page));
+    if (params?.pageSize) qs.set('pageSize', String(params.pageSize));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return requestJson(`/api/devices${suffix}`);
   },

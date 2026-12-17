@@ -889,14 +889,50 @@ function filterDevices(devices: ManagedWindowsDevice[], query: Request['query'])
   );
 }
 
+const DEVICE_SORT_KEYS = [
+  'deviceName',
+  'assignedUser',
+  'osBuild',
+  'deploymentGroup',
+  'lastCheckIn',
+  'updateStatus',
+  'complianceStatus',
+] as const;
+
+/** Sorts a copy of the list. Devices without a value stay at the end in both directions. */
+function sortDevices(devices: ManagedWindowsDevice[], query: Request['query']): ManagedWindowsDevice[] {
+  const key = DEVICE_SORT_KEYS.find((k) => k === query.sort);
+  if (!key) return devices;
+  const direction = query.dir === 'desc' ? -1 : 1;
+  return [...devices].sort((a, b) => {
+    const left = a[key];
+    const right = b[key];
+    if (!left || !right) return Number(!left) - Number(!right);
+    return (
+      direction * left.localeCompare(right, 'en', { numeric: true }) || a.deviceName.localeCompare(b.deviceName, 'en')
+    );
+  });
+}
+
 apiRouter.get('/devices', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const allDevices = await repository.listDevices();
   const filtered = filterDevices(allDevices, req.query);
 
+  const sorted = sortDevices(filtered, req.query);
+
+  // Paging applies only when pageSize is sent, so existing API callers still receive every row.
+  const requestedSize = Math.floor(Number(req.query.pageSize)) || 0;
+  const pageSize = requestedSize > 0 ? Math.min(requestedSize, 200) : sorted.length;
+  const totalPages = Math.max(1, Math.ceil(sorted.length / (pageSize || 1)));
+  const page = Math.min(Math.max(1, Math.floor(Number(req.query.page)) || 1), totalPages);
+
   res.json({
-    devices: filtered,
+    devices: sorted.slice((page - 1) * pageSize, page * pageSize),
     totalCount: allDevices.length,
     filteredCount: filtered.length,
+    page,
+    pageSize,
+    totalPages,
     meta: await buildMeta(),
   });
 });
