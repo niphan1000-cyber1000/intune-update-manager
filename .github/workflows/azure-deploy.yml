@@ -20,6 +20,10 @@ permissions:
   contents: read
 
 jobs:
+  # Every CI job (tests, Trivy filesystem/IaC/image scans, container smoke test) must pass before deploy.
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   quality-gate:
     runs-on: ubuntu-latest
     steps:
@@ -40,7 +44,7 @@ jobs:
         run: bash scripts/production-gate.sh
 
   deploy-azure:
-    needs: quality-gate
+    needs: [ci, quality-gate]
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment || 'production' }}
     steps:
