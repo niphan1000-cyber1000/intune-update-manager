@@ -5,6 +5,7 @@ import {
   Cpu,
   Layers,
   Pause,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -70,6 +71,15 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
 
   // Create Ring Form state
   useEscapeKey(breakGlassTarget !== null, () => setBreakGlassTarget(null));
+
+  const [editingRing, setEditingRing] = useState<UpdateRingPolicy | null>(null);
+  const [editForm, setEditForm] = useState({
+    qualityUpdateDeferralDays: 0,
+    featureUpdateDeferralDays: 0,
+    deadlineForQualityUpdatesDays: 1,
+    gracePeriodDays: 0,
+  });
+  useEscapeKey(editingRing !== null, () => setEditingRing(null));
 
   const [showCreateRing, setShowCreateRing] = useState(false);
   const [ringForm, setRingForm] = useState({
@@ -183,6 +193,77 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
       confirmLabel: nextStatus === 'Paused' ? 'Pause Ring' : 'Resume Ring',
       run: async () => {
         await apiClient.updateRing(ring.id, { status: nextStatus, confirmed: true });
+      },
+    });
+  };
+
+  const openEditRing = (ring: UpdateRingPolicy) => {
+    setEditForm({
+      qualityUpdateDeferralDays: ring.qualityUpdateDeferralDays,
+      featureUpdateDeferralDays: ring.featureUpdateDeferralDays,
+      deadlineForQualityUpdatesDays: ring.deadlineForQualityUpdatesDays,
+      gracePeriodDays: ring.gracePeriodDays,
+    });
+    setEditingRing(ring);
+  };
+
+  const RING_FIELD_LIMITS = {
+    qualityUpdateDeferralDays: { label: 'Quality update deferral (days)', min: 0, max: 30 },
+    featureUpdateDeferralDays: { label: 'Feature update deferral (days)', min: 0, max: 365 },
+    deadlineForQualityUpdatesDays: { label: 'Quality update deadline (days)', min: 1, max: 30 },
+    gracePeriodDays: { label: 'Grace period (days)', min: 0, max: 7 },
+  } as const;
+
+  const editedFields = (): Partial<typeof editForm> => {
+    if (!editingRing) return {};
+    return Object.fromEntries(
+      (Object.keys(editForm) as Array<keyof typeof editForm>)
+        .filter((key) => editForm[key] !== editingRing[key])
+        .map((key) => [key, editForm[key]])
+    );
+  };
+
+  const editFormError = (): string | null => {
+    for (const key of Object.keys(RING_FIELD_LIMITS) as Array<keyof typeof RING_FIELD_LIMITS>) {
+      const { label, min, max } = RING_FIELD_LIMITS[key];
+      const value = editForm[key];
+      if (!Number.isInteger(value) || value < min || value > max) return `${label} must be a whole number from ${min} to ${max}.`;
+    }
+    return null;
+  };
+
+  const submitEditRing = (e: React.FormEvent) => {
+    e.preventDefault();
+    const ring = editingRing;
+    const changes = editedFields();
+    if (!ring || editFormError() || Object.keys(changes).length === 0) return;
+    const live = Boolean(dataSource && dataSource !== 'mock-demo');
+    const summary = Object.entries(changes)
+      .map(([key, value]) => `${RING_FIELD_LIMITS[key as keyof typeof RING_FIELD_LIMITS].label}: ${ring[key as keyof typeof editForm]} → ${value}`)
+      .join('; ');
+    setEditingRing(null);
+    setActionError(null);
+    setPendingAction({
+      title: live ? 'Submit Ring Change Request' : 'Edit Update Ring',
+      description: live
+        ? `Create a Change Request for "${ring.name}". It is applied to Microsoft Graph only after an independent administrator approves it. ${summary}.`
+        : `Apply these settings to "${ring.name}" in the sandbox. ${summary}.`,
+      impactSummary: `Affects ${ring.assignedDevices} devices in ${ring.deploymentGroup} (${ring.assignedGroupId}) via ${ring.apiPlane}.`,
+      confirmLabel: live ? 'Submit Change Request' : 'Save Changes',
+      run: async () => {
+        if (live) {
+          await apiClient.createChangeRequest({
+            title: `Update ${ring.name}`,
+            changeType: 'Modify Update Ring',
+            targetPolicyId: ring.id,
+            targetPolicyName: ring.name,
+            // The server resolves the real group from the ring id; this is only a schema default.
+            deploymentGroup: ring.deploymentGroup === 'Unassigned' ? 'Production' : ring.deploymentGroup,
+            payload: changes,
+          });
+        } else {
+          await apiClient.updateRing(ring.id, { ...changes, confirmed: true });
+        }
       },
     });
   };
@@ -518,6 +599,14 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
                         </td>
                         <td className="py-3 px-4 text-right whitespace-nowrap">
                           {canWrite ? (
+                            <div className="inline-flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => openEditRing(ring)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 rounded hover:bg-slate-100 dark:hover:bg-slate-800"
+                            >
+                              <Pencil className="w-3 h-3" /> Edit
+                            </button>
                             <button
                               type="button"
                               onClick={() => requestToggleRingStatus(ring)}
@@ -533,6 +622,7 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
                                 </>
                               )}
                             </button>
+                            </div>
                           ) : (
                             <span className="text-slate-400">Read-only</span>
                           )}
@@ -1124,6 +1214,69 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
         }}
         onConfirm={executeConfirmedAction}
       />
+
+      {editingRing && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-ring-title"
+        >
+          <form
+            onSubmit={submitEditRing}
+            className="w-full max-w-lg rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-lg p-5 space-y-4 text-xs"
+          >
+            <div>
+              <h2 id="edit-ring-title" className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Edit {editingRing.name}
+              </h2>
+              <p className="text-slate-600 dark:text-slate-400 mt-1">
+                {dataSource && dataSource !== 'mock-demo'
+                  ? 'Changes are submitted as a Change Request and need independent approval before they reach Microsoft Graph.'
+                  : 'Sandbox mode: changes apply immediately and are written to the audit log.'}
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              {(Object.keys(RING_FIELD_LIMITS) as Array<keyof typeof RING_FIELD_LIMITS>).map((key) => (
+                <label key={key} className="block">
+                  <span className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    {RING_FIELD_LIMITS[key].label}
+                  </span>
+                  <input
+                    type="number"
+                    min={RING_FIELD_LIMITS[key].min}
+                    max={RING_FIELD_LIMITS[key].max}
+                    value={editForm[key]}
+                    onChange={(e) => setEditForm({ ...editForm, [key]: e.target.value === '' ? NaN : Number(e.target.value) })}
+                    className="w-full px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-mono"
+                  />
+                </label>
+              ))}
+            </div>
+            {editFormError() && (
+              <div role="alert" className="p-2.5 rounded bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 text-red-900 dark:text-red-200">
+                {editFormError()}
+              </div>
+            )}
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingRing(null)}
+                className="px-3 py-1.5 border border-slate-300 dark:border-slate-700 rounded text-slate-700 dark:text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={Boolean(editFormError()) || Object.keys(editedFields()).length === 0}
+                className="px-3 py-1.5 font-medium text-white bg-sky-700 hover:bg-sky-800 rounded disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                Review Changes
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {breakGlassTarget && (
         <div
