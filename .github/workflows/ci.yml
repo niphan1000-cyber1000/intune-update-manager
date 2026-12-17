@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_call: # azure-deploy.yml runs every job here on the commit being released
 
 permissions:
   contents: read
