@@ -40,6 +40,16 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
   const [deploymentGroup, setDeploymentGroup] = useState(initialFilters?.deploymentGroup || 'all');
   const [osVersion, setOsVersion] = useState('all');
 
+  const [filteredCount, setFilteredCount] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const [sort, setSort] = useState<{ key: string; dir: 'asc' | 'desc' }>({ key: 'deviceName', dir: 'asc' });
+
+  // The page number belongs to one set of filters; any change to them starts again at page 1.
+  const viewKey = JSON.stringify([search, updateStatus, complianceStatus, deploymentGroup, osVersion, sort, pageSize]);
+  const [pageState, setPageState] = useState({ viewKey, page: 1 });
+  const page = pageState.viewKey === viewKey ? pageState.page : 1;
+
   const [selectedDevice, setSelectedDevice] = useState<ManagedWindowsDevice | null>(null);
 
   useEffect(() => {
@@ -55,11 +65,23 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
     setLoading(true);
     setError(null);
     apiClient
-      .getDevices({ search, updateStatus, complianceStatus, deploymentGroup, osVersion })
+      .getDevices({
+        search,
+        updateStatus,
+        complianceStatus,
+        deploymentGroup,
+        osVersion,
+        sort: sort.key,
+        dir: sort.dir,
+        page,
+        pageSize,
+      })
       .then((res) => {
         if (!cancelled) {
           setDevices(res.devices);
           setTotalCount(res.totalCount);
+          setFilteredCount(res.filteredCount);
+          setTotalPages(res.totalPages);
         }
       })
       .catch((err) => {
@@ -72,7 +94,7 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [search, updateStatus, complianceStatus, deploymentGroup, osVersion]);
+  }, [search, updateStatus, complianceStatus, deploymentGroup, osVersion, sort, page, pageSize]);
 
   useEscapeKey(selectedDevice !== null, () => setSelectedDevice(null));
 
@@ -91,6 +113,24 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
     deploymentGroup !== 'all' ||
     osVersion !== 'all';
 
+  const sortHeader = (key: string, label: string, className: string) => (
+    <th className={className} aria-sort={sort.key === key ? (sort.dir === 'asc' ? 'ascending' : 'descending') : undefined}>
+      <button
+        type="button"
+        onClick={() => setSort({ key, dir: sort.key === key && sort.dir === 'asc' ? 'desc' : 'asc' })}
+        className="inline-flex items-center gap-1 font-medium hover:text-slate-900 dark:hover:text-slate-100"
+      >
+        {label}
+        <span aria-hidden="true">{sort.key === key ? (sort.dir === 'asc' ? '▲' : '▼') : '↕'}</span>
+      </button>
+    </th>
+  );
+
+  const firstRow = filteredCount === 0 ? 0 : (page - 1) * pageSize + 1;
+  const lastRow = Math.min(page * pageSize, filteredCount);
+  const pageButtonClass =
+    'px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 font-medium hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40';
+
   return (
     <div className="space-y-5">
       {/* Header */}
@@ -100,7 +140,7 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
             Device Inventory &amp; Update Status
           </h1>
           <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-            Showing <span className="font-mono tabular-nums font-medium">{devices.length}</span> of{' '}
+            Showing <span className="font-mono tabular-nums font-medium">{filteredCount}</span> of{' '}
             <span className="font-mono tabular-nums font-medium">{totalCount}</span> Windows endpoints enrolled in Intune
           </p>
         </div>
@@ -203,13 +243,13 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-xs font-medium text-slate-600 dark:text-slate-400">
-                  <th className="py-2.5 px-3 md:px-4 whitespace-nowrap">Device Name &amp; ID</th>
-                  <th className="hidden md:table-cell py-2.5 px-4 whitespace-nowrap">Assigned User</th>
-                  <th className="hidden md:table-cell py-2.5 px-4 whitespace-nowrap">Windows Edition / Version</th>
-                  <th className="hidden md:table-cell py-2.5 px-4 whitespace-nowrap">Deployment Ring</th>
-                  <th className="hidden md:table-cell py-2.5 px-4 whitespace-nowrap">Last Check-In</th>
-                  <th className="py-2.5 px-3 md:px-4 whitespace-nowrap">Update Status</th>
-                  <th className="hidden md:table-cell py-2.5 px-4 whitespace-nowrap">Compliance</th>
+                  {sortHeader('deviceName', 'Device Name & ID', 'py-2.5 px-3 md:px-4 whitespace-nowrap')}
+                  {sortHeader('assignedUser', 'Assigned User', 'hidden md:table-cell py-2.5 px-4 whitespace-nowrap')}
+                  {sortHeader('osBuild', 'Windows Edition / Version', 'hidden md:table-cell py-2.5 px-4 whitespace-nowrap')}
+                  {sortHeader('deploymentGroup', 'Deployment Ring', 'hidden md:table-cell py-2.5 px-4 whitespace-nowrap')}
+                  {sortHeader('lastCheckIn', 'Last Check-In', 'hidden md:table-cell py-2.5 px-4 whitespace-nowrap')}
+                  {sortHeader('updateStatus', 'Update Status', 'py-2.5 px-3 md:px-4 whitespace-nowrap')}
+                  {sortHeader('complianceStatus', 'Compliance', 'hidden md:table-cell py-2.5 px-4 whitespace-nowrap')}
                   <th className="py-2.5 px-2 md:px-4 text-right whitespace-nowrap">
                     <span className="sr-only sm:not-sr-only">Details</span>
                   </th>
@@ -311,6 +351,48 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
           </div>
         )}
       </div>
+
+      {/* Pagination */}
+      {!error && (
+        <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600 dark:text-slate-400">
+          <span className="font-mono tabular-nums">
+            {firstRow}-{lastRow} of {filteredCount}
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={pageSize}
+              onChange={(e) => setPageSize(Number(e.target.value))}
+              aria-label="Rows per page"
+              className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+            >
+              {[25, 50, 100].map((size) => (
+                <option key={size} value={size}>
+                  {size} per page
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={loading || page <= 1}
+              onClick={() => setPageState({ viewKey, page: page - 1 })}
+              className={pageButtonClass}
+            >
+              Previous
+            </button>
+            <span className="font-mono tabular-nums">
+              Page {page} / {totalPages}
+            </span>
+            <button
+              type="button"
+              disabled={loading || page >= totalPages}
+              onClick={() => setPageState({ viewKey, page: page + 1 })}
+              className={pageButtonClass}
+            >
+              Next
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Slide-over Device Inspector Drawer */}
       {selectedDevice && (
