@@ -118,10 +118,10 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
       <button
         type="button"
         onClick={() => setSort({ key, dir: sort.key === key && sort.dir === 'asc' ? 'desc' : 'asc' })}
-        className="inline-flex items-center gap-1 font-medium hover:text-slate-900 dark:hover:text-slate-100"
+        className="inline-flex items-center gap-1 text-left font-medium hover:underline hover:text-slate-900 dark:hover:text-slate-100"
       >
         {label}
-        <span aria-hidden="true">{sort.key === key ? (sort.dir === 'asc' ? '▲' : '▼') : '↕'}</span>
+        {sort.key === key && <span aria-hidden="true">{sort.dir === 'asc' ? '▲' : '▼'}</span>}
       </button>
     </th>
   );
@@ -243,15 +243,15 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-xs font-medium text-slate-600 dark:text-slate-400">
-                  {sortHeader('deviceName', 'Device Name & ID', 'py-2.5 px-3 md:px-4 whitespace-nowrap')}
-                  {sortHeader('assignedUser', 'Assigned User', 'hidden md:table-cell py-2.5 px-4 whitespace-nowrap')}
-                  {sortHeader('osBuild', 'Windows Edition / Version', 'hidden md:table-cell py-2.5 px-4 whitespace-nowrap')}
-                  {sortHeader('deploymentGroup', 'Deployment Ring', 'hidden md:table-cell py-2.5 px-4 whitespace-nowrap')}
-                  {sortHeader('lastCheckIn', 'Last Check-In', 'hidden md:table-cell py-2.5 px-4 whitespace-nowrap')}
-                  {sortHeader('updateStatus', 'Update Status', 'py-2.5 px-3 md:px-4 whitespace-nowrap')}
-                  {sortHeader('complianceStatus', 'Compliance', 'hidden md:table-cell py-2.5 px-4 whitespace-nowrap')}
-                  <th className="py-2.5 px-2 md:px-4 text-right whitespace-nowrap">
-                    <span className="sr-only sm:not-sr-only">Details</span>
+                  {sortHeader('deviceName', 'Device Name & ID', 'py-2.5 px-2 xl:px-3')}
+                  {sortHeader('assignedUser', 'Assigned User', 'hidden md:table-cell py-2.5 px-2 xl:px-3')}
+                  {sortHeader('osBuild', 'Windows Edition / Version', 'hidden md:table-cell py-2.5 px-2 xl:px-3')}
+                  {sortHeader('deploymentGroup', 'Deployment Ring', 'hidden md:table-cell py-2.5 px-2 xl:px-3')}
+                  {sortHeader('lastCheckIn', 'Last Check-In', 'hidden md:table-cell py-2.5 px-2 xl:px-3')}
+                  {sortHeader('updateStatus', 'Update Status', 'py-2.5 px-2 xl:px-3')}
+                  {sortHeader('complianceStatus', 'Compliance', 'hidden md:table-cell py-2.5 px-2 xl:px-3')}
+                  <th className="py-2.5 px-2 xl:px-3 text-right whitespace-nowrap">
+                    <span className="sr-only 2xl:not-sr-only">Details</span>
                   </th>
                 </tr>
               </thead>
@@ -287,27 +287,27 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
                       onClick={() => setSelectedDevice(device)}
                       className="hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors"
                     >
-                      <td className="py-2.5 px-3 md:px-4 whitespace-nowrap">
+                      <td className="py-2.5 px-2 xl:px-3 whitespace-nowrap">
                         <div className="font-medium text-slate-900 dark:text-slate-100">{device.deviceName}</div>
                         <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">{device.deviceId}</div>
                         <div className="md:hidden text-[11px] text-slate-500 dark:text-slate-400">{device.assignedUser}</div>
                       </td>
-                      <td className="hidden md:table-cell py-2.5 px-4 whitespace-nowrap">
+                      <td className="hidden md:table-cell py-2.5 px-2 xl:px-3 2xl:whitespace-nowrap">
                         <div className="text-slate-900 dark:text-slate-100">{device.assignedUser}</div>
                         <div className="text-[11px] text-slate-500 dark:text-slate-400">{device.department}</div>
                       </td>
-                      <td className="hidden md:table-cell py-2.5 px-4 whitespace-nowrap">
+                      <td className="hidden md:table-cell py-2.5 px-2 xl:px-3 2xl:whitespace-nowrap">
                         <div className="text-slate-900 dark:text-slate-100">
                           {device.windowsEdition} &middot; {device.windowsVersion}
                         </div>
                         <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                          Build {device.osBuild} (Target {device.targetVersion})
+                          Build {device.osBuild} <span className="block 2xl:inline">(Target {device.targetVersion})</span>
                         </div>
                       </td>
-                      <td className="hidden md:table-cell py-2.5 px-4 whitespace-nowrap text-slate-700 dark:text-slate-300">
+                      <td className="hidden md:table-cell py-2.5 px-2 xl:px-3 whitespace-nowrap text-slate-700 dark:text-slate-300">
                         {device.deploymentGroup}
                       </td>
-                      <td className="hidden md:table-cell py-2.5 px-4 whitespace-nowrap font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                      <td className="hidden md:table-cell py-2.5 px-2 xl:px-3 whitespace-nowrap font-mono tabular-nums text-slate-600 dark:text-slate-400">
                         {device.lastCheckIn ? (
                           <>
                             {new Date(device.lastCheckIn).toLocaleString('en-GB', {
@@ -326,7 +326,7 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
                           <span className="text-slate-400 dark:text-slate-500">Unknown</span>
                         )}
                       </td>
-                      <td className="py-2.5 px-3 md:px-4 whitespace-nowrap">
+                      <td className="py-2.5 px-2 xl:px-3 whitespace-nowrap">
                         <UpdateStatusText value={device.updateStatus} />
                         {device.lastErrorCode && (
                           <div className="text-[11px] font-mono text-red-700 dark:text-red-400 mt-0.5">
@@ -334,12 +334,12 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
                           </div>
                         )}
                       </td>
-                      <td className="hidden md:table-cell py-2.5 px-4 whitespace-nowrap">
+                      <td className="hidden md:table-cell py-2.5 px-2 xl:px-3 whitespace-nowrap">
                         <ComplianceText value={device.complianceStatus} />
                       </td>
-                      <td className="py-2.5 px-2 md:px-4 text-right whitespace-nowrap">
+                      <td className="py-2.5 px-2 xl:px-3 text-right whitespace-nowrap">
                         <span className="inline-flex items-center gap-0.5 text-sky-700 dark:text-sky-400 font-medium">
-                          <span className="hidden sm:inline">Inspect</span>
+                          <span className="hidden 2xl:inline">Inspect</span>
                           <ChevronRight className="w-3.5 h-3.5" />
                         </span>
                       </td>

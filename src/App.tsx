@@ -432,7 +432,10 @@ export function App() {
         )}
 
         <main className="flex-1 p-4 lg:p-6 max-w-[1600px] w-full mx-auto">
-          {activeModule === 'dashboard' && (
+          {/* Pages load their own data, so none of them may mount before the session exists. */}
+          {!sessionUser && <p className="text-xs text-slate-500 dark:text-slate-400">Signing in&hellip;</p>}
+
+          {activeModule === 'dashboard' && sessionUser && (
             <DashboardView
               data={dashboardData}
               loading={dashboardLoading}
@@ -442,7 +445,7 @@ export function App() {
             />
           )}
 
-          {activeModule === 'devices' && (
+          {activeModule === 'devices' && sessionUser && (
             <DeviceInventoryView
               initialFilters={deviceFilterPreset}
               onExportCsv={(filters) => apiClient.downloadReport('inventory', 'csv', filters)}
@@ -467,11 +470,11 @@ export function App() {
             />
           )}
 
-          {activeModule === 'compliance' && <ComplianceView />}
+          {activeModule === 'compliance' && sessionUser && <ComplianceView />}
 
-          {activeModule === 'reports' && <ReportsView onAuditChanged={loadDashboard} />}
+          {activeModule === 'reports' && sessionUser && <ReportsView onAuditChanged={loadDashboard} />}
 
-          {activeModule === 'notifications' && (
+          {activeModule === 'notifications' && sessionUser && (
             <NotificationsView
               onNavigate={handleNavigate}
               onCountChange={setUnreadNotifications}
