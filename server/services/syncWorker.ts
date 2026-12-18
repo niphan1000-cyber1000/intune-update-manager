@@ -23,6 +23,14 @@ import { GraphApiError, graphClient } from './graphClient.ts';
  * - R1.7: Syncs read-only WUfB updatePolicies catalog state when permitted
  */
 
+import {
+  buildRequiredRevisions,
+  evaluatePatchLevel,
+  QUALITY_CATALOG_PATH,
+  type RawQualityCatalogEntry,
+  type RequiredRevisions,
+} from './patchLevel.ts';
+
 const GRAPH_SYNC_LOCK_NAME = 'microsoft-graph-sync';
 const GRAPH_SYNC_LOCK_TTL_SECONDS = 600;
 const GRAPH_SYNC_RENEW_INTERVAL_MS = 120_000;
@@ -440,10 +448,47 @@ function deriveExplicitUpdateStatus(raw: RawGraphDevice): ManagedWindowsDevice['
   return 'Unknown';
 }
 
+function deriveSecurityState(
+  updateStatus: ManagedWindowsDevice['updateStatus'],
+  complianceStatus: ManagedWindowsDevice['complianceStatus']
+): ManagedWindowsDevice['securityState'] {
+  if (updateStatus === 'Failed') return 'Critical';
+  if (updateStatus === 'Downloading' || updateStatus === 'Pending install' || updateStatus === 'Pending restart') {
+    return 'Exposed';
+  }
+  if (updateStatus === 'Up to date') return 'Current';
+  return complianceStatus === 'Non-compliant' ? 'Exposed' : 'Unknown build';
+}
+
+/**
+ * Delta sync only returns devices that changed, but a new Patch Tuesday changes the answer for every
+ * device. Returns the stored devices whose patch level differs under the current catalog.
+ */
+export function reevaluatePatchLevel(
+  devices: ManagedWindowsDevice[],
+  required: RequiredRevisions
+): ManagedWindowsDevice[] {
+  return devices.flatMap((device) => {
+    if (!['Up to date', 'Pending install', 'Unknown'].includes(device.updateStatus)) return [];
+    if (!device.lastCheckIn) return [];
+    const updateStatus = evaluatePatchLevel(device.osBuild, required);
+    if (updateStatus === 'Unknown' || updateStatus === device.updateStatus) return [];
+    return [
+      {
+        ...device,
+        updateStatus,
+        securityState: deriveSecurityState(updateStatus, device.complianceStatus),
+        pendingUpdatesCount: updateStatus === 'Up to date' ? 0 : 1,
+      },
+    ];
+  });
+}
+
 export function normalizeGraphDevice(
   raw: RawGraphDevice,
   staleThresholdDays: number,
-  groupMapping?: ResolvedDeviceGroupMapping
+  groupMapping?: ResolvedDeviceGroupMapping,
+  requiredRevisions?: RequiredRevisions
 ): ManagedWindowsDevice {
   const syncRaw = raw.lastSyncDateTime?.trim();
   const parsedSyncMs = syncRaw ? Date.parse(syncRaw) : NaN;
@@ -483,6 +528,9 @@ export function normalizeGraphDevice(
     updateStatus = 'Unknown';
   } else {
     updateStatus = deriveExplicitUpdateStatus(raw);
+    if (updateStatus === 'Unknown' && requiredRevisions) {
+      updateStatus = evaluatePatchLevel(meta.osBuild, requiredRevisions);
+    }
   }
 
   let securityState: ManagedWindowsDevice['securityState'];
@@ -490,20 +538,8 @@ export function normalizeGraphDevice(
     securityState = 'Not checked in 90+ days';
   } else if (!lastCheckIn || meta.version === 'Unknown') {
     securityState = 'Unknown build';
-  } else if (updateStatus === 'Failed') {
-    securityState = 'Critical';
-  } else if (
-    updateStatus === 'Downloading' ||
-    updateStatus === 'Pending install' ||
-    updateStatus === 'Pending restart'
-  ) {
-    securityState = 'Exposed';
-  } else if (updateStatus === 'Up to date') {
-    securityState = 'Current';
-  } else if (complianceStatus === 'Non-compliant') {
-    securityState = 'Exposed';
   } else {
-    securityState = 'Unknown build';
+    securityState = deriveSecurityState(updateStatus, complianceStatus);
   }
 
   const department = raw.department?.trim() || raw.deviceCategoryDisplayName?.trim() || 'Unassigned';
@@ -958,6 +994,30 @@ export async function runGraphSync(
       }
     }
 
+    // Patch level: compare each device build with the Windows Update catalog (Graph /beta).
+    let requiredRevisions: RequiredRevisions | undefined;
+    if (!graphClient.isWufbBetaEnabled()) {
+      warnings.push('Update status is Unknown: set ENABLE_WUFB_DS_BETA=true to read the Windows Update catalog.');
+    } else {
+      try {
+        // Newest entries come first, so stopping at the page cap only drops long-superseded releases.
+        const catalog = await graphClient.fetchAllPages<RawQualityCatalogEntry>(QUALITY_CATALOG_PATH, 5, {
+          apiVersion: 'beta',
+        });
+        totalPages += catalog.pagesFetched;
+        requiredRevisions = buildRequiredRevisions(catalog.items);
+        if (requiredRevisions.size === 0) {
+          warnings.push('Windows Update catalog returned no security revisions; update status is Unknown.');
+        }
+      } catch (catalogErr) {
+        warnings.push(
+          `Windows Update catalog unavailable (needs WindowsUpdates.ReadWrite.All); update status is Unknown. ${
+            catalogErr instanceof Error ? catalogErr.message : ''
+          }`.trim()
+        );
+      }
+    }
+
     // Deduplicate and normalize Intune Windows devices with real Entra group + target version resolution
     const dedupedDeviceMap = new Map<string, ManagedWindowsDevice>();
     for (const rawDev of deviceDelta.items) {
@@ -983,13 +1043,20 @@ export async function runGraphSync(
       }
       dedupedDeviceMap.set(
         rawDev.id,
-        normalizeGraphDevice(rawDev, settings.staleDeviceThresholdDays, mapping)
+        normalizeGraphDevice(rawDev, settings.staleDeviceThresholdDays, mapping, requiredRevisions)
       );
     }
     const normalizedDevices = Array.from(dedupedDeviceMap.values());
 
+    let reevaluatedDevices: ManagedWindowsDevice[] = [];
+    if (isDeltaExecution && requiredRevisions) {
+      const skip = new Set([...dedupedDeviceMap.keys(), ...deviceDelta.removedIds]);
+      const unchanged = (await repository.listDevices()).filter((d) => !skip.has(d.deviceId));
+      reevaluatedDevices = reevaluatePatchLevel(unchanged, requiredRevisions);
+    }
+
     await repository.applySyncedGraphSnapshot({
-      devices: normalizedDevices,
+      devices: [...normalizedDevices, ...reevaluatedDevices],
       removedDeviceIds: deviceDelta.removedIds,
       isDelta: isDeltaExecution,
       isTruncated: anyTruncated,

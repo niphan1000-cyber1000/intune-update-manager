@@ -111,7 +111,7 @@ export function getGraphIntegrationStatus(): GraphIntegrationStatus {
       {
         scope: 'WindowsUpdates.ReadWrite.All',
         phase: 'Phase 3 (Policy Write)',
-        purpose: 'Orchestrate Feature, Expedited Quality, and Driver update deployments via Graph.',
+        purpose: 'Orchestrate Feature, Expedited Quality, and Driver update deployments via Graph. Also needed to read the Windows Update catalog for device update status.',
       },
     ],
     graphEndpoints: [
