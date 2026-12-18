@@ -7,9 +7,11 @@ import {
   detectConflictsOnPolicies,
   mockStore,
 } from '../data/mockIntuneStore.ts';
+import { normalizeDeviceScope } from '../services/deviceScope.ts';
 import type {
   AdminRole,
   AuditIntegrityReport,
+  DeviceScope,
   AuditLogEntry,
   BitLockerStatus,
   BreakGlassEvent,
@@ -2536,8 +2538,9 @@ export const repository = {
           mfa_enabled: boolean;
           sync_source: RbacMember['syncSource'] | null;
           last_synced_at: Date | null;
+          device_scope: unknown;
         }>(
-          `SELECT id, display_name, email, entra_object_id, role, department, last_sign_in, mfa_enabled, sync_source, last_synced_at
+          `SELECT id, display_name, email, entra_object_id, role, department, last_sign_in, mfa_enabled, sync_source, last_synced_at, device_scope
            FROM rbac_assignments ORDER BY display_name ASC`
         );
         return res.rows.map((r) => ({
@@ -2551,6 +2554,7 @@ export const repository = {
           mfaEnabled: r.mfa_enabled,
           syncSource: r.sync_source ?? 'Seeded',
           lastSyncedAt: r.last_synced_at ? safeIso(r.last_synced_at) : undefined,
+          deviceScope: normalizeDeviceScope(r.device_scope),
         }));
       } catch (err) {
         rethrowIfStrict('listRbacMembers', err);
@@ -2665,6 +2669,32 @@ export const repository = {
     };
     list.push(created);
     return created;
+  },
+
+  async updateRbacMemberDeviceScope(
+    memberId: string,
+    scope: DeviceScope | null,
+    tx?: PoolClient | null
+  ): Promise<RbacMember | null> {
+    const executor = tx ?? getActivePoolOrThrowInProd();
+    if (executor) {
+      try {
+        const res = await executor.query(
+          `UPDATE rbac_assignments SET device_scope = $2::jsonb WHERE id = $1 RETURNING id`,
+          [memberId, scope === null ? null : JSON.stringify(scope)]
+        );
+        if (!res.rows[0]) return null;
+        return (await this.listRbacMembers()).find((m) => m.id === memberId) ?? null;
+      } catch (err) {
+        if (tx) throw err;
+        rethrowIfStrict('updateRbacMemberDeviceScope', err);
+      }
+    }
+    if (isStrictNoMockData()) return null;
+    const member = mockStore.rbacMembers.find((m) => m.id === memberId);
+    if (!member) return null;
+    member.deviceScope = scope;
+    return member;
   },
 
   async updateRbacMemberRole(memberId: string, role: AdminRole, tx?: PoolClient | null): Promise<RbacMember | null> {

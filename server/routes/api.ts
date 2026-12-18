@@ -42,6 +42,7 @@ import {
   reassignGroupSchema,
   systemSettingsPatchSchema,
   updateDriverPolicySchema,
+  updateDeviceScopeSchema,
   updateRbacSchema,
   updateRingSchema,
 } from '../schemas/validation.ts';
@@ -51,6 +52,7 @@ import {
   isEntraSsoConfigured,
   syncEntraDirectoryRolesFromGraph,
 } from '../services/entraAuth.ts';
+import { isScopeLimited, normalizeDeviceScope, scopeDevices } from '../services/deviceScope.ts';
 import { dispatchOperationalAlert } from '../services/alertDispatcher.ts';
 import { getGraphIntegrationStatus } from '../services/graphAdapter.ts';
 import { GraphApiError, graphClient } from '../services/graphClient.ts';
@@ -66,6 +68,7 @@ import { getSyncStatusSummary, runGraphSync } from '../services/syncWorker.ts';
 import { getTelemetrySnapshot } from '../services/telemetry.ts';
 import { buildXlsxBuffer } from '../services/xlsxBuilder.ts';
 import type {
+  DeploymentGroup,
   ManagedWindowsDevice,
   AdminRole,
   AuditLogEntry,
@@ -119,6 +122,64 @@ function computeRequestHash(operation: string, resourceId: string, body: unknown
 
 // Enforce CSRF checks on all state-changing requests (inspects cookies/Origin directly)
 apiRouter.use(verifyCsrfOnMutation);
+
+/** Accounts limited to part of the fleet are read-only: a ring or policy also covers devices outside their scope. */
+apiRouter.use(async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method) || req.path.startsWith('/auth/')) {
+    next();
+    return;
+  }
+  try {
+    await requireAuth(req, res, async () => {
+      if (!isScopeLimited(req.sessionUser)) {
+        next();
+        return;
+      }
+      await appendAuditLog(req, {
+        action: `Blocked ${req.method} ${req.path}`,
+        targetType: 'RBAC',
+        targetName: req.sessionUser?.email ?? 'unknown',
+        result: 'Denied (RBAC)',
+        details: 'Account is limited to part of the device fleet and cannot make changes.',
+      });
+      res.status(403).json({
+        error: 'This account is limited to part of the device fleet and has read-only access.',
+        code: 'SCOPE_LIMITED_READ_ONLY',
+      });
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+function denyIfScopeLimited(req: AuthenticatedRequest, res: Response, what: string): boolean {
+  if (!isScopeLimited(req.sessionUser)) return false;
+  res.status(403).json({
+    error: `${what} cover the whole fleet and are not available to accounts limited to part of it.`,
+    code: 'SCOPE_LIMITED',
+  });
+  return true;
+}
+
+/** Group totals come from the whole fleet, so a limited account gets them recomputed from its own devices. */
+function scopeGroupTotals(groups: DeploymentGroup[], devices: ManagedWindowsDevice[]): DeploymentGroup[] {
+  return groups
+    .map((group) => {
+      const members = devices.filter((d) => d.deploymentGroupId === group.id);
+      const compliant = members.filter((d) => d.complianceStatus === 'Compliant').length;
+      return {
+        ...group,
+        deviceCount: members.length,
+        upToDateCount: members.filter((d) => d.updateStatus === 'Up to date').length,
+        pendingCount: members.filter((d) =>
+          ['Downloading', 'Pending install', 'Pending restart'].includes(d.updateStatus)
+        ).length,
+        failedCount: members.filter((d) => d.updateStatus === 'Failed').length,
+        compliancePercent: members.length ? Number(((compliant / members.length) * 100).toFixed(1)) : 100,
+      };
+    })
+    .filter((group) => group.deviceCount > 0);
+}
 
 function getTrustedClientIp(req: Request): string {
   const ip = req.ip || req.socket?.remoteAddress || '127.0.0.1';
@@ -571,7 +632,17 @@ apiRouter.post('/auth/logout', async (req: Request, res: Response) => {
    SYSTEM STATUS, SYNC & SETTINGS
    =========================== */
 
-apiRouter.get('/system/status', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+/** Sync jobs report whole-fleet totals, which a limited account must not see. */
+function sanitizeSyncFor(req: AuthenticatedRequest, sync: Awaited<ReturnType<typeof getSyncStatusSummary>>) {
+  if (!isScopeLimited(req.sessionUser)) return sync;
+  return {
+    ...sync,
+    recentJobs: sync.recentJobs.map((job) => ({ ...job, devicesSynced: 0, policiesSynced: 0, pagesFetched: 0 })),
+    countsHidden: true,
+  };
+}
+
+apiRouter.get('/system/status', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   await verifyDatabaseHealth();
   const [sync, settings, meta] = await Promise.all([
     getSyncStatusSummary(),
@@ -581,7 +652,7 @@ apiRouter.get('/system/status', requireAuth, async (_req: AuthenticatedRequest, 
   res.json({
     graph: getGraphIntegrationStatus(),
     graphTelemetry: graphClient.getTelemetryMetrics(),
-    sync,
+    sync: sanitizeSyncFor(req, sync),
     settings,
     meta,
   });
@@ -623,9 +694,9 @@ apiRouter.post(
   }
 );
 
-apiRouter.get('/sync/status', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+apiRouter.get('/sync/status', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   res.json({
-    sync: await getSyncStatusSummary(),
+    sync: sanitizeSyncFor(req, await getSyncStatusSummary()),
     health: graphClient.getHealthSnapshot(),
     meta: await buildMeta(),
   });
@@ -724,8 +795,9 @@ apiRouter.patch(
    DASHBOARD OVERVIEW
    =========================== */
 
-apiRouter.get('/dashboard/overview', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
-  const [devices, ringSummaries, policyConflicts, notifications, settings, meta] = await Promise.all([
+apiRouter.get('/dashboard/overview', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const limited = isScopeLimited(req.sessionUser);
+  const [allDevices, allGroups, allConflicts, allNotifications, settings, meta] = await Promise.all([
     repository.listDevices(),
     repository.listDeploymentGroups(),
     repository.detectPolicyConflicts(),
@@ -733,6 +805,11 @@ apiRouter.get('/dashboard/overview', requireAuth, async (_req: AuthenticatedRequ
     repository.getSystemSettings(),
     buildMeta(),
   ]);
+  const devices = scopeDevices(allDevices, req.sessionUser);
+  const ringSummaries = limited ? scopeGroupTotals(allGroups, devices) : allGroups;
+  // Conflicts, alerts and saved trend points are computed over the whole fleet, so a limited account gets none of them.
+  const policyConflicts = limited ? [] : allConflicts;
+  const notifications = limited ? [] : allNotifications;
 
   const totalDevices = devices.length;
   const upToDate = devices.filter((d) => d.updateStatus === 'Up to date').length;
@@ -829,7 +906,7 @@ apiRouter.get('/dashboard/overview', requireAuth, async (_req: AuthenticatedRequ
     failed: pct(failedUpdates),
   };
   const deploymentTrends =
-    recordedSnapshots.length > 0
+    !limited && recordedSnapshots.length > 0
       ? recordedSnapshots.map((s) => ({
           week: s.week,
           compliant: s.compliant,
@@ -915,7 +992,7 @@ function sortDevices(devices: ManagedWindowsDevice[], query: Request['query']): 
 }
 
 apiRouter.get('/devices', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const allDevices = await repository.listDevices();
+  const allDevices = scopeDevices(await repository.listDevices(), req.sessionUser);
   const filtered = filterDevices(allDevices, req.query);
 
   const sorted = sortDevices(filtered, req.query);
@@ -938,7 +1015,8 @@ apiRouter.get('/devices', requireAuth, async (req: AuthenticatedRequest, res: Re
 });
 
 apiRouter.get('/devices/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const device = await repository.getDeviceById(String(req.params.id));
+  const found = await repository.getDeviceById(String(req.params.id));
+  const device = found && scopeDevices([found], req.sessionUser)[0];
   if (!device) {
     res.status(404).json({ error: 'Device not found in inventory.' });
     return;
@@ -950,7 +1028,8 @@ apiRouter.get('/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
    UPDATE POLICIES & RINGS
    =========================== */
 
-apiRouter.get('/policies', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+apiRouter.get('/policies', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (denyIfScopeLimited(req, res, 'Update policies and rings')) return;
   const [
     updateRings,
     featurePolicies,
@@ -985,6 +1064,68 @@ apiRouter.get('/policies', requireAuth, async (_req: AuthenticatedRequest, res: 
     meta,
   });
 });
+
+apiRouter.patch(
+  '/admin/rbac/:memberId/device-scope',
+  requireAuth,
+  requireRole(['Global Update Administrator']),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const existing = (await repository.listRbacMembers()).find((m) => m.id === req.params.memberId);
+    if (!existing) {
+      res.status(404).json({ error: 'RBAC user record not found.' });
+      return;
+    }
+    if (existing.id === req.sessionUser?.id || existing.email.trim().toLowerCase() === (req.sessionUser?.email ?? '').trim().toLowerCase()) {
+      res.status(403).json({
+        error: 'Separation of Duties: Administrators cannot modify their own device scope.',
+        code: 'SEPARATION_OF_DUTIES',
+      });
+      return;
+    }
+    if (existing.role === 'Global Update Administrator') {
+      res.status(400).json({
+        error: 'Global Update Administrators cannot be limited to part of the fleet.',
+        code: 'SCOPE_NOT_ALLOWED_FOR_ROLE',
+      });
+      return;
+    }
+
+    const parsed = parseBody(updateDeviceScopeSchema, req, res);
+    if (!parsed) return;
+    const scope = normalizeDeviceScope(parsed.deviceScope);
+
+    if (
+      !(await enforceWriteSafeguards(req, res, 'RBAC', existing.email, 'Modify RBAC Device Scope', {
+        allowInLiveGraphGovernance: true,
+      }))
+    ) {
+      return;
+    }
+
+    const updated = await repository.withAuditTransaction(async (tx) => {
+      const member = await repository.updateRbacMemberDeviceScope(existing.id, scope, tx);
+      if (!member) return { result: null };
+      return {
+        result: member,
+        audit: {
+          entry: buildAuditEntry(req, {
+            action: 'Updated RBAC Device Scope',
+            targetType: 'RBAC',
+            targetName: member.email,
+            result: 'Success',
+            details: `Device scope changed from ${JSON.stringify(existing.deviceScope ?? null)} to ${JSON.stringify(scope)}.`,
+          }),
+          correlationId: req.correlationId,
+        },
+      };
+    });
+    if (!updated) {
+      res.status(404).json({ error: 'RBAC user record not found.' });
+      return;
+    }
+    res.json({ member: updated, meta: await buildMeta() });
+  }
+);
 
 apiRouter.post(
   '/policies/rings',
@@ -1295,7 +1436,8 @@ apiRouter.patch(
    CHANGE REQUEST GOVERNANCE & APPROVAL WORKFLOW
    =========================== */
 
-apiRouter.get('/change-requests', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+apiRouter.get('/change-requests', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (denyIfScopeLimited(req, res, 'Change requests')) return;
   const [changeRequests, policyVersions, meta] = await Promise.all([
     repository.listChangeRequests(),
     repository.listPolicyVersions(),
@@ -2330,12 +2472,14 @@ apiRouter.post(
    DEPLOYMENT GROUPS
    =========================== */
 
-apiRouter.get('/groups', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
-  const [groups, devices, meta] = await Promise.all([
+apiRouter.get('/groups', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const [allGroups, allDevices, meta] = await Promise.all([
     repository.listDeploymentGroups(),
     repository.listDevices(),
     buildMeta(),
   ]);
+  const devices = scopeDevices(allDevices, req.sessionUser);
+  const groups = isScopeLimited(req.sessionUser) ? scopeGroupTotals(allGroups, devices) : allGroups;
   const groupsWithDevices = groups.map((group) => ({
     ...group,
     devices: devices.filter((d) =>
@@ -2407,13 +2551,15 @@ apiRouter.patch(
    COMPLIANCE & REMEDIATION
    =========================== */
 
-apiRouter.get('/compliance', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
-  const [devices, settings, policyConflicts, meta] = await Promise.all([
+apiRouter.get('/compliance', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const [allDevices, settings, allConflicts, meta] = await Promise.all([
     repository.listDevices(),
     repository.getSystemSettings(),
     repository.detectPolicyConflicts(),
     buildMeta(),
   ]);
+  const devices = scopeDevices(allDevices, req.sessionUser);
+  const policyConflicts = isScopeLimited(req.sessionUser) ? [] : allConflicts;
 
   const nonCompliantDevices = devices.filter((d) => d.complianceStatus !== 'Compliant');
   const failedDevices = devices.filter((d) => d.updateStatus === 'Failed');
@@ -2477,7 +2623,8 @@ apiRouter.get('/compliance', requireAuth, async (_req: AuthenticatedRequest, res
 
 async function buildReportRows(
   reportType: string,
-  query: Request['query'] = {}
+  query: Request['query'] = {},
+  user?: SessionUser
 ): Promise<{ title: string; rows: Record<string, string | number>[] }> {
   if (reportType === 'audit') {
     const logs = await repository.listAuditLogs();
@@ -2499,7 +2646,7 @@ async function buildReportRows(
     };
   }
 
-  const devices = filterDevices(await repository.listDevices(), query);
+  const devices = filterDevices(scopeDevices(await repository.listDevices(), user), query);
 
   switch (reportType) {
     case 'failed':
@@ -2593,14 +2740,16 @@ export function escapeCsvCell(value: string | number): string {
 
 apiRouter.get('/reports/preview', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const type = typeof req.query.type === 'string' ? req.query.type : 'compliance';
-  const { title, rows } = await buildReportRows(type, req.query);
+  if (type === 'audit' && denyIfScopeLimited(req, res, 'Audit reports')) return;
+  const { title, rows } = await buildReportRows(type, req.query, req.sessionUser);
   res.json({ title, type, totalRows: rows.length, rows, meta: await buildMeta() });
 });
 
 apiRouter.get('/reports/export', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const type = typeof req.query.type === 'string' ? req.query.type : 'compliance';
   const format = req.query.format === 'xlsx' ? 'xlsx' : 'csv';
-  const { title, rows } = await buildReportRows(type, req.query);
+  if (type === 'audit' && denyIfScopeLimited(req, res, 'Audit reports')) return;
+  const { title, rows } = await buildReportRows(type, req.query, req.sessionUser);
   const dateStamp = new Date().toISOString().slice(0, 10);
   const safeFilename = `${title}_${dateStamp}`;
 
@@ -2638,8 +2787,10 @@ apiRouter.get('/reports/export', requireAuth, async (req: AuthenticatedRequest, 
    NOTIFICATIONS & AUDIT LOGS
    =========================== */
 
-apiRouter.get('/notifications', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
-  const [notifications, meta] = await Promise.all([repository.listNotifications(), buildMeta()]);
+apiRouter.get('/notifications', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const [allNotifications, meta] = await Promise.all([repository.listNotifications(), buildMeta()]);
+  // Alerts are raised over the whole fleet, so a limited account sees none.
+  const notifications = isScopeLimited(req.sessionUser) ? [] : allNotifications;
   res.json({
     notifications,
     unreadCount: notifications.filter((n) => !n.acknowledged).length,
@@ -2682,6 +2833,7 @@ apiRouter.patch(
 );
 
 apiRouter.get('/audit-logs', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (denyIfScopeLimited(req, res, 'Audit logs')) return;
   const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
   const resultFilter = typeof req.query.result === 'string' ? req.query.result : 'all';
   const [logs, meta] = await Promise.all([repository.listAuditLogs(search, resultFilter), buildMeta()]);

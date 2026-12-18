@@ -415,6 +415,4 @@ ALTER TABLE change_requests ADD COLUMN IF NOT EXISTS break_glass_used BOOLEAN NO
 ALTER TABLE change_requests ADD COLUMN IF NOT EXISTS break_glass_ticket VARCHAR(64);
 ALTER TABLE rbac_assignments ADD COLUMN IF NOT EXISTS sync_source VARCHAR(32) NOT NULL DEFAULT 'Seeded';
 ALTER TABLE rbac_assignments ADD COLUMN IF NOT EXISTS last_synced_at TIMESTAMPTZ;
-
-
-
+ALTER TABLE rbac_assignments ADD COLUMN IF NOT EXISTS device_scope JSONB;
