@@ -433,6 +433,12 @@ export function App() {
 
         <main className="flex-1 p-4 lg:p-6 max-w-[1600px] w-full mx-auto">
           {/* Pages load their own data, so none of them may mount before the session exists. */}
+          {sessionUser && sessionUser.role !== 'Global Update Administrator' && sessionUser.deviceScope && (
+            <div className="mb-4 p-3 rounded border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/30 text-xs text-sky-900 dark:text-sky-200">
+              <strong>Limited view.</strong> This account sees only part of the fleet and has read-only access. Totals,
+              reports and exports cover your devices only.
+            </div>
+          )}
           {!sessionUser && <p className="text-xs text-slate-500 dark:text-slate-400">Signing in&hellip;</p>}
 
           {activeModule === 'dashboard' && sessionUser && (
