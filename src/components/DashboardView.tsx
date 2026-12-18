@@ -543,7 +543,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   {versionDistribution.map((entry, idx) => (
                     <Cell
                       key={entry.version}
-                      fill={entry.version.includes('24H2') ? '#0284C7' : entry.version.includes('23H2') ? '#0EA5E9' : idx % 2 === 0 ? '#D97706' : '#64748B'}
+                      fill={entry.version.includes('25H2') || entry.version.includes('24H2') ? '#0284C7' : entry.version.includes('23H2') ? '#0EA5E9' : idx % 2 === 0 ? '#D97706' : '#64748B'}
                     />
                   ))}
                 </Bar>

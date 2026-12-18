@@ -116,6 +116,12 @@ variable "waf_edge_protected" {
   default     = false
 }
 
+variable "enable_wufb_ds_beta" {
+  description = "Opt in to Microsoft Graph /beta Windows Update endpoints, which also supply device update status. Beta APIs carry no Microsoft production SLA; enable only after formal risk approval (ADR-0006)"
+  type        = bool
+  default     = false
+}
+
 variable "backup_encryption_key" {
   description = "Master passphrase stored in Key Vault for AES-256-GCM DR backups and cold audit archiving"
   type        = string
