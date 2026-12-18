@@ -104,6 +104,12 @@ export const updateRbacSchema = z.object({
   confirmed: z.boolean().optional(),
 });
 
+const scopeList = z.array(z.string().trim().min(1).max(200)).max(200);
+export const updateDeviceScopeSchema = z.object({
+  deviceScope: z.object({ categories: scopeList.optional(), groupIds: scopeList.optional() }).strict().nullable(),
+  confirmed: z.boolean().optional(),
+});
+
 export const acknowledgeNotificationSchema = z.object({
   acknowledged: z.boolean().default(true),
 });

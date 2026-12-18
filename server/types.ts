@@ -221,6 +221,14 @@ export interface NotificationAlert {
   relatedModule: 'devices' | 'compliance' | 'policies' | 'groups';
 }
 
+/** Limits the devices a user can see. Omitted fields are unrestricted; an empty list matches nothing. */
+export interface DeviceScope {
+  /** Intune device categories (stored on devices as `department`). */
+  categories?: string[];
+  /** Deployment group ids. */
+  groupIds?: string[];
+}
+
 export interface RbacMember {
   id: string;
   displayName: string;
@@ -232,6 +240,7 @@ export interface RbacMember {
   mfaEnabled: boolean;
   syncSource?: 'Seeded' | 'Entra OIDC' | 'Entra Graph Sync' | 'Local Governance Override';
   lastSyncedAt?: string;
+  deviceScope?: DeviceScope | null;
 }
 
 export interface SystemSettings {
@@ -252,6 +261,8 @@ export interface SessionUser {
   tenantId: string;
   authMode: 'demo-session' | 'entra-id-oauth';
   scopes: string[];
+  /** Read from the directory record on every request, never stored in the session. */
+  deviceScope?: DeviceScope | null;
 }
 
 export type ChangeRequestStatus =

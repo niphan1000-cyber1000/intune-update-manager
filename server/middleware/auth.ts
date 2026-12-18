@@ -255,15 +255,17 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
     return;
   }
 
-  let effectiveUser = record.user;
+  let effectiveUser: SessionUser = { ...record.user, deviceScope: null };
   const directoryMember = await repository.findRbacMemberByIdentity(record.user.id, record.user.email);
   if (directoryMember && directoryMember.role !== record.user.role) {
     effectiveUser = {
-      ...record.user,
+      ...effectiveUser,
       role: directoryMember.role,
       scopes: ROLE_SCOPES[directoryMember.role],
     };
   }
+  // Read on every request so a changed scope applies at once, not at the next sign-in.
+  effectiveUser.deviceScope = directoryMember?.deviceScope ?? null;
 
   req.sessionUser = effectiveUser;
   req.sessionToken = token;
