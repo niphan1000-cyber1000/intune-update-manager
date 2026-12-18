@@ -17,6 +17,7 @@ import type {
   PolicyVersionRecord,
   QualityUpdatePolicy,
   RbacMember,
+  DeviceScope,
   SessionUser,
   SystemSettings,
   UpdateRingPolicy,
@@ -549,6 +550,13 @@ export const apiClient = {
     return requestJson(`/api/admin/rbac/${encodeURIComponent(memberId)}`, {
       method: 'PATCH',
       body: JSON.stringify({ role, confirmed }),
+    });
+  },
+
+  updateRbacDeviceScope(memberId: string, deviceScope: DeviceScope | null, confirmed: boolean) {
+    return requestJson(`/api/admin/rbac/${encodeURIComponent(memberId)}/device-scope`, {
+      method: 'PATCH',
+      body: JSON.stringify({ deviceScope, confirmed }),
     });
   },
 

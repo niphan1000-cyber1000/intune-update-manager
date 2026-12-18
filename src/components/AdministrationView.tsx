@@ -19,6 +19,7 @@ import type {
   AuditIntegrityReport,
   AuditLogEntry,
   BreakGlassEvent,
+  DeviceScope,
   RbacMember,
   SessionUser,
   SystemSettings,
@@ -30,6 +31,7 @@ import {
   type SystemStatusResponse,
 } from '../services/apiClient';
 import { ConfirmActionModal } from './ConfirmActionModal';
+import { DeviceScopeDialog, describeDeviceScope } from './DeviceScopeDialog';
 import { UpdateStatusText } from './StatusIndicator';
 
 interface AdministrationViewProps {
@@ -65,6 +67,13 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
     member: RbacMember;
     newRole: AdminRole;
   } | null>(null);
+  const [scopeEdit, setScopeEdit] = useState<{
+    member: RbacMember;
+    categories: string[];
+    groups: Array<{ id: string; name: string }>;
+  } | null>(null);
+  const [scopeLoading, setScopeLoading] = useState(false);
+  const [scopeError, setScopeError] = useState<string | null>(null);
   const [roleLoading, setRoleLoading] = useState(false);
   const [roleError, setRoleError] = useState<string | null>(null);
 
@@ -182,6 +191,38 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
       await loadAll();
     } catch (err) {
       setNotice({ type: 'error', text: err instanceof ApiError ? err.message : 'Probe failed.' });
+    }
+  };
+
+  const openScopeEditor = async (member: RbacMember) => {
+    setScopeError(null);
+    try {
+      const { groups } = await apiClient.getGroups();
+      const categories = new Set(groups.flatMap((g) => g.devices.map((d) => d.department)));
+      categories.delete('Unassigned');
+      setScopeEdit({
+        member,
+        categories: [...categories],
+        groups: groups.map((g) => ({ id: g.id, name: g.name })),
+      });
+    } catch (err) {
+      setNotice({ type: 'error', text: err instanceof ApiError ? err.message : 'Could not load categories.' });
+    }
+  };
+
+  const saveDeviceScope = async (scope: DeviceScope | null) => {
+    if (!scopeEdit) return;
+    setScopeLoading(true);
+    setScopeError(null);
+    try {
+      await apiClient.updateRbacDeviceScope(scopeEdit.member.id, scope, true);
+      setNotice({ type: 'success', text: `Updated device scope for ${scopeEdit.member.displayName}.` });
+      setScopeEdit(null);
+      await loadAll();
+    } catch (err) {
+      setScopeError(err instanceof ApiError ? err.message : 'Failed to update device scope.');
+    } finally {
+      setScopeLoading(false);
     }
   };
 
@@ -578,6 +619,7 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
                     <th className="py-2.5 px-4">Department</th>
                     <th className="py-2.5 px-4">Entra Object ID</th>
                     <th className="py-2.5 px-4">Assigned Role</th>
+                    <th className="py-2.5 px-4">Device Scope</th>
                     <th className="py-2.5 px-4">Provenance</th>
                     <th className="py-2.5 px-4">MFA</th>
                   </tr>
@@ -620,6 +662,27 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
                               {m.role}
                               {isSelf ? ' (Self)' : ''}
                             </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-xs text-slate-700 dark:text-slate-300">
+                          {m.role === 'Global Update Administrator' ? (
+                            <span className="text-slate-500 dark:text-slate-400">All devices (cannot be limited)</span>
+                          ) : (
+                            <div className="flex items-center gap-2">
+                              <span className="max-w-[16rem] truncate" title={describeDeviceScope(m.deviceScope)}>
+                                {describeDeviceScope(m.deviceScope)}
+                              </span>
+                              {isGlobalAdmin && !isSelf && (
+                                <button
+                                  type="button"
+                                  onClick={() => openScopeEditor(m)}
+                                  aria-label={`Edit device scope for ${m.displayName}`}
+                                  className="text-sky-700 dark:text-sky-400 hover:underline font-medium"
+                                >
+                                  Edit
+                                </button>
+                              )}
+                            </div>
                           )}
                         </td>
                         <td className="py-3 px-4 whitespace-nowrap text-[11px] text-slate-500 dark:text-slate-400">
@@ -802,6 +865,19 @@ export const AdministrationView: React.FC<AdministrationViewProps> = ({
             </button>
           </div>
         </div>
+      )}
+
+      {scopeEdit && (
+        <DeviceScopeDialog
+          member={scopeEdit.member}
+          categories={scopeEdit.categories}
+          groups={scopeEdit.groups}
+          readOnlyDemoMode={sysStatus?.settings.readOnlyDemoMode ?? true}
+          loading={scopeLoading}
+          error={scopeError}
+          onCancel={() => setScopeEdit(null)}
+          onSave={saveDeviceScope}
+        />
       )}
 
       <ConfirmActionModal
