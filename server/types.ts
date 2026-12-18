@@ -69,7 +69,7 @@ export interface ManagedWindowsDevice {
     | 'Windows 10 Enterprise'
     | 'Windows 10 Pro'
     | 'Unknown';
-  windowsVersion: '24H2' | '23H2' | '22H2' | '21H2' | 'Unknown';
+  windowsVersion: '25H2' | '24H2' | '23H2' | '22H2' | '21H2' | 'Unknown';
   osBuild: string;
   targetVersion: string;
   lastCheckIn: string | null;

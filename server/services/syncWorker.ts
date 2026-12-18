@@ -198,6 +198,14 @@ function deriveWindowsMetadata(osVersion?: string): {
     };
   }
 
+  if (majorBuild >= 26200) {
+    return {
+      edition: 'Windows 11 Enterprise',
+      version: '25H2',
+      osBuild: raw,
+      majorBuild,
+    };
+  }
   if (majorBuild >= 26100) {
     return {
       edition: 'Windows 11 Enterprise',

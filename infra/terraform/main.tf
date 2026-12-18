@@ -428,6 +428,10 @@ resource "azurerm_container_app" "app" {
         value = "graph"
       }
       env {
+        name  = "ENABLE_WUFB_DS_BETA"
+        value = tostring(var.enable_wufb_ds_beta)
+      }
+      env {
         name  = "ENABLE_DEMO_AUTH"
         value = "false"
       }

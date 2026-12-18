@@ -216,6 +216,7 @@ export const DeviceInventoryView: React.FC<DeviceInventoryViewProps> = ({
           className="px-2.5 py-1.5 text-xs rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-200 focus:outline-none focus:border-sky-600"
         >
           <option value="all">OS Version: All</option>
+          <option value="25H2">25H2</option>
           <option value="24H2">24H2</option>
           <option value="23H2">23H2</option>
           <option value="22H2">22H2</option>
