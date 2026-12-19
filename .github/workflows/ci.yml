@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
   workflow_call: # azure-deploy.yml runs every job here on the commit being released
+    inputs:
+      export-image:
+        description: 'Upload the scanned container image so the caller can deploy that exact image'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -139,3 +144,21 @@ jobs:
           severity: 'CRITICAL'
           ignore-unfixed: true
           exit-code: '1'
+
+      - name: Export the scanned image for deployment
+        if: ${{ inputs.export-image }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/image-export"
+          docker image inspect --format '{{.Id}}' intune-update-manager:ci > "$RUNNER_TEMP/image-export/image-id.txt"
+          docker save intune-update-manager:ci | gzip -1 > "$RUNNER_TEMP/image-export/image.tar.gz"
+
+      - name: Upload the scanned image
+        if: ${{ inputs.export-image }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: scanned-image
+          path: ${{ runner.temp }}/image-export
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error

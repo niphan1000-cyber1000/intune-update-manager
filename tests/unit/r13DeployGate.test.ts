@@ -21,4 +21,25 @@ describe('Deployment release gate', () => {
     }
     expect(ci.match(/trivy-action@/g)).toHaveLength(3);
   });
+
+  it('deploys the exact image that CI scanned, without rebuilding it', () => {
+    expect(deploy).toMatch(/uses: \.\/\.github\/workflows\/ci\.yml\n\s+with:\n\s+export-image: true/);
+    expect(deploy).not.toContain('docker build');
+    expect(deploy).toContain('actions/download-artifact@v4');
+    expect(deploy).toContain('docker load');
+    expect(deploy).toContain('image-id.txt');
+
+    const scan = ci.indexOf('image-ref: \'intune-update-manager:ci\'');
+    const exportStep = ci.indexOf('docker save intune-update-manager:ci');
+    expect(scan).toBeGreaterThan(-1);
+    expect(exportStep).toBeGreaterThan(scan);
+    expect(ci).toContain('actions/upload-artifact@v4');
+    expect(ci.match(/if: \$\{\{ inputs\.export-image \}\}/g)).toHaveLength(2);
+
+    const load = deploy.indexOf('docker load');
+    const tag = deploy.indexOf('docker tag intune-update-manager:ci');
+    const push = deploy.indexOf('docker push');
+    expect(tag).toBeGreaterThan(load);
+    expect(push).toBeGreaterThan(tag);
+  });
 });
