@@ -71,10 +71,8 @@ export async function runLoadBenchmark(options?: {
     let succeeded = 0;
     let failed = 0;
 
-    const startedAt = performance.now();
-
-    const worker = async (workerIdx: number) => {
-      for (let i = 0; i < requestsPerWorker; i += 1) {
+    const worker = async (workerIdx: number, perWorker: number, record: boolean) => {
+      for (let i = 0; i < perWorker; i += 1) {
         const targetPath = paths[(workerIdx + i) % paths.length];
         const reqStart = performance.now();
         try {
@@ -85,18 +83,26 @@ export async function runLoadBenchmark(options?: {
                 : { Authorization: `Bearer ${session.token}` },
           });
           await res.arrayBuffer();
+          if (!record) continue;
           const elapsed = performance.now() - reqStart;
           durations.push(elapsed);
           if (res.ok) succeeded += 1;
           else failed += 1;
         } catch {
+          if (!record) continue;
           durations.push(performance.now() - reqStart);
           failed += 1;
         }
       }
     };
 
-    await Promise.all(Array.from({ length: concurrency }, (_, idx) => worker(idx)));
+    // Warm-up round (not measured): the first requests pay for JIT compilation and new connections,
+    // which on a shared CI runner made a 300-request p95 swing past the SLO at random.
+    // The SLO itself is unchanged; only the cold start is left out of the sample.
+    await Promise.all(Array.from({ length: concurrency }, (_, idx) => worker(idx, paths.length, false)));
+
+    const startedAt = performance.now();
+    await Promise.all(Array.from({ length: concurrency }, (_, idx) => worker(idx, requestsPerWorker, true)));
 
     const totalDurationMs = Math.max(1, performance.now() - startedAt);
     const totalRequests = succeeded + failed;
