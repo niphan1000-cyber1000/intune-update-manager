@@ -17,9 +17,9 @@ export function normalizeDeviceScope(value: unknown): DeviceScope | null {
   const raw = value as Record<string, unknown>;
   const categories = clean(raw.categories);
   const groupIds = clean(raw.groupIds);
-  if (categories === undefined && groupIds === undefined) {
-    return 'categories' in raw || 'groupIds' in raw ? { categories: [] } : null;
-  }
+  // A scope object that names no usable limit (`{}`, unknown keys, unreadable lists) limits to nothing.
+  // Only null or undefined means "no limit", so an empty form submission can never widen access.
+  if (categories === undefined && groupIds === undefined) return { categories: [] };
   return { ...(categories !== undefined && { categories }), ...(groupIds !== undefined && { groupIds }) };
 }
 
