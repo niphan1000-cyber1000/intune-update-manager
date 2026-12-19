@@ -23,6 +23,8 @@ jobs:
   # Every CI job (tests, Trivy filesystem/IaC/image scans, container smoke test) must pass before deploy.
   ci:
     uses: ./.github/workflows/ci.yml
+    with:
+      export-image: true
 
   quality-gate:
     runs-on: ubuntu-latest
@@ -57,13 +59,28 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Build and push hardened container image to Azure Container Registry
+      - name: Download the image that CI built and scanned
+        uses: actions/download-artifact@v4
+        with:
+          name: scanned-image
+          path: ${{ runner.temp }}/scanned-image
+
+      - name: Push the scanned container image to Azure Container Registry (no rebuild)
         env:
           ACR_NAME: ${{ vars.AZURE_ACR_NAME }}
           IMAGE_TAG: ${{ github.sha }}
+          IMAGE_DIR: ${{ runner.temp }}/scanned-image
         run: |
+          set -euo pipefail
+          gunzip -c "${IMAGE_DIR}/image.tar.gz" | docker load
+          EXPECTED_ID=$(cat "${IMAGE_DIR}/image-id.txt")
+          LOADED_ID=$(docker image inspect --format '{{.Id}}' intune-update-manager:ci)
+          if [ "${LOADED_ID}" != "${EXPECTED_ID}" ]; then
+            echo "ERROR: loaded image ${LOADED_ID} differs from the scanned image ${EXPECTED_ID}." >&2
+            exit 1
+          fi
           az acr login --name "${ACR_NAME}"
-          docker build --target runtime -t "${ACR_NAME}.azurecr.io/intune-update-manager:${IMAGE_TAG}" .
+          docker tag intune-update-manager:ci "${ACR_NAME}.azurecr.io/intune-update-manager:${IMAGE_TAG}"
           docker push "${ACR_NAME}.azurecr.io/intune-update-manager:${IMAGE_TAG}"
 
       - name: Execute Private VNet Database Migration Job before traffic shift (R5.3.1)
