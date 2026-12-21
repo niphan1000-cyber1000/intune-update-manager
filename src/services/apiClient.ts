@@ -1,4 +1,5 @@
 import type {
+  DeploymentGroupType,
   AdminRole,
   AuditIntegrityReport,
   AuditLogEntry,
@@ -226,9 +227,7 @@ function createInitialDemoState(): DemoState {
     id: 'demo-admin-01',
     displayName: 'Sandbox Update Admin',
     email: 'admin-demo@contoso-intune.local',
-    role: 'Global Update Administrator',
-    department: 'Endpoint Platform Engineering',
-    entraObjectId: '00000000-0000-0000-0000-000000000101',
+    role: 'Global Update Administrator',    entraObjectId: '00000000-0000-0000-0000-000000000101',
     deviceScope: null,
   };
 
@@ -240,12 +239,13 @@ function createInitialDemoState(): DemoState {
       description: 'IT engineering, security reviewers, and early validation workstations.',
       entraGroupId: 'ent-grp-pilot-001',
       ringName: 'Pilot Ring - Early Validation',
+      ringId: 'ring-pilot',
+      ringId: 'ring-pilot',
       maintenanceWindow: 'Daily 01:00-04:00 ICT',
       ownerEmail: 'pilot-lead@contoso-intune.local',
       deviceCount: 8,
       upToDateCount: 7,
-      failedCount: 0,
-      compliancePercent: 87.5,
+      failedCount: 0,      compliancePercent: 87.5,
     },
     {
       id: 'grp-prod',
@@ -254,11 +254,14 @@ function createInitialDemoState(): DemoState {
       description: 'Standard enterprise laptops and desktops across corporate departments.',
       entraGroupId: 'ent-grp-prod-002',
       ringName: 'Production Ring - General Fleet',
+      ringId: 'ring-prod',
+      ringId: 'ring-prod',
       maintenanceWindow: 'Weekdays 22:00-05:00 ICT',
       ownerEmail: 'endpoint-ops@contoso-intune.local',
       deviceCount: 16,
       upToDateCount: 12,
       failedCount: 2,
+      pendingCount: 2,
       compliancePercent: 81.3,
     },
     {
@@ -268,12 +271,13 @@ function createInitialDemoState(): DemoState {
       description: 'High-availability operational endpoints with controlled maintenance windows.',
       entraGroupId: 'ent-grp-crit-003',
       ringName: 'Critical Systems Ring - Controlled',
+      ringId: 'ring-crit',
+      ringId: 'ring-crit',
       maintenanceWindow: 'Sunday 00:00-04:00 ICT',
       ownerEmail: 'soc-ops@contoso-intune.local',
       deviceCount: 6,
       upToDateCount: 4,
-      failedCount: 1,
-      compliancePercent: 83.3,
+      failedCount: 1,      compliancePercent: 83.3,
     },
   ];
 
@@ -290,20 +294,22 @@ function createInitialDemoState(): DemoState {
       windowsVersion: '24H2',
       osBuild: '26100.2605',
       targetVersion: '24H2',
-      deploymentGroup: 'Production',
+      targetGroup: 'Production',
       ringName: 'Production Ring - General Fleet',
+      ringId: 'ring-prod',
+      ringId: 'ring-prod',
       lastCheckIn: '2026-12-20T23:40:00.000Z',
       daysSinceCheckIn: 0,
       updateStatus: 'Up to date',
       complianceStatus: 'Compliant',
       pendingQualityCount: 0,
       pendingFeatureCount: 0,
-      lastErrorCode: null,
-      lastErrorMessage: null,
+      lastErrorCode: undefined,
+      lastErrorMessage: undefined,
       bitLockerStatus: 'Encrypted',
       hardwareReadiness: {
         status: 'Capable',
-        tpmStatus: 'TPM 2.0 Ready',
+        tpmStatus: 'TPM 2.0 Verified',
         secureBootStatus: 'Enabled',
         cpuCompatible: true,
         ramGb: 16,
@@ -315,7 +321,7 @@ function createInitialDemoState(): DemoState {
           id: 'uh-1',
           kbNumber: 'KB5048667',
           title: '2026-12 Cumulative Update for Windows 11 Version 24H2 (x64)',
-          category: 'Quality Update',
+          category: 'Security Quality Update',
           installedAt: '2026-12-12T02:15:00.000Z',
           result: 'Succeeded',
         },
@@ -333,20 +339,22 @@ function createInitialDemoState(): DemoState {
       windowsVersion: '25H2',
       osBuild: '26200.2161',
       targetVersion: '25H2',
-      deploymentGroup: 'Pilot',
+      targetGroup: 'Pilot',
       ringName: 'Pilot Ring - Early Validation',
+      ringId: 'ring-pilot',
+      ringId: 'ring-pilot',
       lastCheckIn: '2026-12-21T00:10:00.000Z',
       daysSinceCheckIn: 0,
       updateStatus: 'Up to date',
       complianceStatus: 'Compliant',
       pendingQualityCount: 0,
       pendingFeatureCount: 0,
-      lastErrorCode: null,
-      lastErrorMessage: null,
+      lastErrorCode: undefined,
+      lastErrorMessage: undefined,
       bitLockerStatus: 'Encrypted',
       hardwareReadiness: {
         status: 'Capable',
-        tpmStatus: 'TPM 2.0 Ready',
+        tpmStatus: 'TPM 2.0 Verified',
         secureBootStatus: 'Enabled',
         cpuCompatible: true,
         ramGb: 32,
@@ -358,7 +366,7 @@ function createInitialDemoState(): DemoState {
           id: 'uh-2',
           kbNumber: 'KB5048685',
           title: '2026-12 Cumulative Update for Windows 11 Version 25H2 (x64)',
-          category: 'Quality Update',
+          category: 'Security Quality Update',
           installedAt: '2026-12-10T01:40:00.000Z',
           result: 'Succeeded',
         },
@@ -376,8 +384,10 @@ function createInitialDemoState(): DemoState {
       windowsVersion: '24H2',
       osBuild: '26100.2314',
       targetVersion: '24H2',
-      deploymentGroup: 'Production',
+      targetGroup: 'Production',
       ringName: 'Production Ring - General Fleet',
+      ringId: 'ring-prod',
+      ringId: 'ring-prod',
       lastCheckIn: '2026-12-20T21:15:00.000Z',
       daysSinceCheckIn: 0,
       updateStatus: 'Failed',
@@ -389,7 +399,7 @@ function createInitialDemoState(): DemoState {
       bitLockerStatus: 'Encrypted',
       hardwareReadiness: {
         status: 'Capable',
-        tpmStatus: 'TPM 2.0 Ready',
+        tpmStatus: 'TPM 2.0 Verified',
         secureBootStatus: 'Enabled',
         cpuCompatible: true,
         ramGb: 16,
@@ -401,7 +411,7 @@ function createInitialDemoState(): DemoState {
           id: 'uh-3',
           kbNumber: 'KB5048667',
           title: '2026-12 Cumulative Update for Windows 11 Version 24H2 (x64)',
-          category: 'Quality Update',
+          category: 'Security Quality Update',
           installedAt: '2026-12-18T03:05:00.000Z',
           result: 'Failed',
           errorCode: '0x800f0922',
@@ -420,20 +430,22 @@ function createInitialDemoState(): DemoState {
       windowsVersion: '24H2',
       osBuild: '26100.2454',
       targetVersion: '24H2',
-      deploymentGroup: 'Critical Systems',
+      targetGroup: 'Critical Systems',
       ringName: 'Critical Systems Ring - Controlled',
+      ringId: 'ring-crit',
+      ringId: 'ring-crit',
       lastCheckIn: '2026-12-20T18:50:00.000Z',
       daysSinceCheckIn: 0,
       updateStatus: 'Pending restart',
       complianceStatus: 'In grace period',
       pendingQualityCount: 1,
       pendingFeatureCount: 0,
-      lastErrorCode: null,
-      lastErrorMessage: null,
+      lastErrorCode: undefined,
+      lastErrorMessage: undefined,
       bitLockerStatus: 'Encrypted',
       hardwareReadiness: {
         status: 'Capable',
-        tpmStatus: 'TPM 2.0 Ready',
+        tpmStatus: 'TPM 2.0 Verified',
         secureBootStatus: 'Enabled',
         cpuCompatible: true,
         ramGb: 16,
@@ -445,7 +457,7 @@ function createInitialDemoState(): DemoState {
           id: 'uh-4',
           kbNumber: 'KB5048667',
           title: '2026-12 Cumulative Update for Windows 11 Version 24H2 (x64)',
-          category: 'Quality Update',
+          category: 'Security Quality Update',
           installedAt: '2026-12-20T01:20:00.000Z',
           result: 'Pending Restart',
         },
@@ -463,8 +475,10 @@ function createInitialDemoState(): DemoState {
       windowsVersion: '22H2',
       osBuild: '19045.5131',
       targetVersion: '24H2',
-      deploymentGroup: 'Production',
+      targetGroup: 'Production',
       ringName: 'Production Ring - General Fleet',
+      ringId: 'ring-prod',
+      ringId: 'ring-prod',
       lastCheckIn: '2026-08-10T10:00:00.000Z',
       daysSinceCheckIn: 133,
       updateStatus: 'Stale (>90d)',
@@ -476,7 +490,7 @@ function createInitialDemoState(): DemoState {
       bitLockerStatus: 'Not Encrypted',
       hardwareReadiness: {
         status: 'Capable',
-        tpmStatus: 'TPM 2.0 Ready',
+        tpmStatus: 'TPM 2.0 Verified',
         secureBootStatus: 'Enabled',
         cpuCompatible: true,
         ramGb: 16,
@@ -488,7 +502,7 @@ function createInitialDemoState(): DemoState {
           id: 'uh-5',
           kbNumber: 'KB5046613',
           title: '2026-11 Cumulative Update for Windows 10 Version 22H2',
-          category: 'Quality Update',
+          category: 'Security Quality Update',
           installedAt: '2026-08-09T04:10:00.000Z',
           result: 'Failed',
           errorCode: '0x80070070',
@@ -502,15 +516,15 @@ function createInitialDemoState(): DemoState {
       id: 'ring-pilot',
       name: 'Pilot Ring - Early Validation',
       description: 'Fast validation ring for Windows 11 quality and feature updates.',
-      deploymentGroup: 'Pilot',
+      targetGroup: 'Pilot',
       assignedGroupId: 'ent-grp-pilot-001',
-      apiPlane: 'Microsoft Graph Beta / Intune Ring Policy',
+      apiPlane: 'WUfB Deployment Service (Graph)',
       qualityUpdateDeferralDays: 0,
       featureUpdateDeferralDays: 0,
       deadlineForQualityUpdatesDays: 2,
       deadlineForFeatureUpdatesDays: 7,
       gracePeriodDays: 1,
-      autoRestartBehavior: 'Auto install and restart at maintenance time',
+      autoRestartBehavior: 'Auto install and restart without end-user control',
       activeHoursStart: '08:00',
       activeHoursEnd: '18:00',
       allowWindows11Upgrade: true,
@@ -523,15 +537,15 @@ function createInitialDemoState(): DemoState {
       id: 'ring-prod',
       name: 'Production Ring - General Fleet',
       description: 'Standard enterprise ring with controlled deferral and grace window.',
-      deploymentGroup: 'Production',
+      targetGroup: 'Production',
       assignedGroupId: 'ent-grp-prod-002',
-      apiPlane: 'Microsoft Graph Beta / Intune Ring Policy',
+      apiPlane: 'WUfB Deployment Service (Graph)',
       qualityUpdateDeferralDays: 4,
       featureUpdateDeferralDays: 14,
       deadlineForQualityUpdatesDays: 7,
       deadlineForFeatureUpdatesDays: 21,
       gracePeriodDays: 3,
-      autoRestartBehavior: 'Auto install and restart at maintenance time',
+      autoRestartBehavior: 'Auto install and restart without end-user control',
       activeHoursStart: '08:00',
       activeHoursEnd: '18:00',
       allowWindows11Upgrade: true,
@@ -544,15 +558,15 @@ function createInitialDemoState(): DemoState {
       id: 'ring-crit',
       name: 'Critical Systems Ring - Controlled',
       description: 'Strict maintenance window governance for critical operational endpoints.',
-      deploymentGroup: 'Critical Systems',
+      targetGroup: 'Critical Systems',
       assignedGroupId: 'ent-grp-crit-003',
-      apiPlane: 'Microsoft Graph Beta / Intune Ring Policy',
+      apiPlane: 'WUfB Deployment Service (Graph)',
       qualityUpdateDeferralDays: 3,
       featureUpdateDeferralDays: 0,
       deadlineForQualityUpdatesDays: 5,
       deadlineForFeatureUpdatesDays: 14,
       gracePeriodDays: 2,
-      autoRestartBehavior: 'Auto install and restart at maintenance time',
+      autoRestartBehavior: 'Auto install and restart without end-user control',
       activeHoursStart: '07:00',
       activeHoursEnd: '19:00',
       allowWindows11Upgrade: false,
@@ -569,13 +583,14 @@ function createInitialDemoState(): DemoState {
       name: 'Enterprise Windows 11 24H2 Rollout',
       description: 'Standardizes Windows 11 feature level on version 24H2.',
       targetVersion: 'Windows 11, version 24H2',
-      rolloutMode: 'Gradual Rollout',
+      rolloutMode: 'Immediate',
       offerStartDate: '2026-11-01',
-      deploymentGroup: 'Production',
-      apiPlane: 'WUfB Deployment Service Feature Policy',
+      targetGroup: 'Production',
+      apiPlane: 'WUfB Deployment Service (Graph)',
       succeededCount: 12,
       inProgressCount: 2,
       failedCount: 2,
+      pendingCount: 2,
       status: 'Active',
     },
   ];
@@ -589,8 +604,8 @@ function createInitialDemoState(): DemoState {
       kbArticle: 'KB5048667',
       expediteEnabled: true,
       daysUntilForcedReboot: 2,
-      deploymentGroup: 'Pilot',
-      apiPlane: 'WUfB Deployment Service Quality Policy',
+      targetGroup: 'Pilot',
+      apiPlane: 'WUfB Deployment Service (Graph)',
       installedCount: 23,
       pendingCount: 4,
       failedCount: 3,
@@ -603,12 +618,18 @@ function createInitialDemoState(): DemoState {
       id: 'dp-prod',
       name: 'Production Firmware & Driver Gate',
       description: 'Reviews recommended chipset, NIC, and storage drivers before deployment.',
-      deploymentGroup: 'Production',
+      targetGroup: 'Production',
       approvalMethod: 'Manual Review',
       deferralDays: 5,
       approvedDriversCount: 14,
       pendingReviewCount: 3,
       status: 'Active',
+      apiPlane: 'WUfB Deployment Service (Graph)',
+      assignedGroupId: 'ent-grp-prod-002',
+      lastModified: now,
+      apiPlane: 'WUfB Deployment Service (Graph)',
+      assignedGroupId: 'ent-grp-prod-002',
+      lastModified: now,
     },
   ];
 
@@ -619,7 +640,7 @@ function createInitialDemoState(): DemoState {
       changeType: 'Modify Update Ring',
       targetPolicyId: 'ring-prod',
       targetPolicyName: 'Production Ring - General Fleet',
-      deploymentGroup: 'Production',
+      targetGroup: 'Production',
       requestedByName: 'Niran Wattana',
       requestedByEmail: 'niran.w@contoso-intune.local',
       status: 'Pending Approval',
@@ -627,7 +648,7 @@ function createInitialDemoState(): DemoState {
       impact: {
         affectedDevicesCount: 16,
         targetGroup: 'Production',
-        apiPlane: 'Microsoft Graph Beta / Intune Ring Policy',
+        apiPlane: 'WUfB Deployment Service (Graph)',
       },
       createdAt: now,
     },
@@ -691,7 +712,7 @@ function createInitialDemoState(): DemoState {
       timestamp: now,
       actorName: user.displayName,
       actorRole: user.role,
-      action: 'SESSION_DEMO_INIT',
+      action: 'System Setting',
       targetType: 'Session',
       targetName: user.email,
       result: 'Success',
@@ -704,11 +725,9 @@ function createInitialDemoState(): DemoState {
       id: 'rb-01',
       displayName: 'Sandbox Update Admin',
       email: 'admin-demo@contoso-intune.local',
-      role: 'Global Update Administrator',
-      department: 'Endpoint Platform Engineering',
-      entraObjectId: '00000000-0000-0000-0000-000000000101',
+      role: 'Global Update Administrator',      entraObjectId: '00000000-0000-0000-0000-000000000101',
       deviceScope: null,
-      syncSource: 'Static Demo',
+      syncSource: 'Seeded',
       mfaEnabled: true,
     },
     {
@@ -719,7 +738,7 @@ function createInitialDemoState(): DemoState {
       department: 'Finance',
       entraObjectId: '00000000-0000-0000-0000-000000000102',
       deviceScope: { categories: ['Finance'] },
-      syncSource: 'Static Demo',
+      syncSource: 'Seeded',
       mfaEnabled: true,
     },
     {
@@ -730,7 +749,7 @@ function createInitialDemoState(): DemoState {
       department: 'Risk & Compliance',
       entraObjectId: '00000000-0000-0000-0000-000000000103',
       deviceScope: null,
-      syncSource: 'Static Demo',
+      syncSource: 'Seeded',
       mfaEnabled: true,
     },
   ];
@@ -738,8 +757,8 @@ function createInitialDemoState(): DemoState {
   const syncJobs: GraphSyncJob[] = [
     {
       id: 'sync-demo-01',
-      syncType: 'ManagedDevices + UpdateRings',
-      status: 'Completed',
+      syncType: 'Manual',
+      status: 'Succeeded',
       devicesSynced: devices.length,
       policiesSynced: updateRings.length + featurePolicies.length + qualityPolicies.length,
       pagesFetched: 1,
@@ -754,6 +773,14 @@ function createInitialDemoState(): DemoState {
     settings: {
       readOnlyDemoMode: false,
       requireChangeConfirmation: true,
+      staleDeviceThresholdDays: 90,
+      complianceSlaTargetPercent: 90,
+      alertOnFailureCountThreshold: 3,
+      autoDetectApiOverlap: true,
+      staleDeviceThresholdDays: 90,
+      complianceSlaTargetPercent: 90,
+      alertOnFailureCountThreshold: 3,
+      autoDetectApiOverlap: true,
     },
     lastSyncedAt: now,
     devices,
@@ -809,6 +836,8 @@ function computeConflicts(rings: UpdateRingPolicy[]): PolicyConflictWarning[] {
     .map((r) => ({
       id: `conflict-${r.id}`,
       groupName: r.deploymentGroup,
+      entraGroupId: r.assignedGroupId || 'ent-grp-prod-002',
+      severity: 'Medium',
       conflictingPolicies: [r.name, 'Enterprise Windows 11 24H2 Rollout'],
       recommendation: `Set feature deferral to 0 days on "${r.name}" so Feature Update policies govern OS upgrades without overlap.`,
     }));
@@ -959,7 +988,7 @@ async function handleStaticDemo<T>(path: string, options: RequestInit = {}): Pro
           displayName: demoState.user.displayName,
           email: demoState.user.email,
           role: demoState.user.role,
-          department: demoState.user.department,
+          
         },
       ],
       meta: buildDemoMeta(),
@@ -1050,7 +1079,7 @@ async function handleStaticDemo<T>(path: string, options: RequestInit = {}): Pro
     demoState.updateRings = demoState.updateRings.map((r) =>
       r.id === id ? { ...r, ...body, lastModified: new Date().toISOString() } : r
     );
-    recordDemoAudit('UPDATE_RING_DEMO', 'UpdateRing', id, `Updated ring fields: ${Object.keys(body).join(', ')}`);
+    recordDemoAudit('Update Ring', 'UpdateRing', id, `Updated ring fields: ${Object.keys(body).join(', ')}`);
     return { ok: true, meta: buildDemoMeta() } as T;
   }
 
@@ -1062,23 +1091,24 @@ async function handleStaticDemo<T>(path: string, options: RequestInit = {}): Pro
       description: String(body.description || 'Created in static browser demo.'),
       deploymentGroup: (body.deploymentGroup as UpdateRingPolicy['deploymentGroup']) || 'Production',
       assignedGroupId: 'ent-grp-prod-002',
-      apiPlane: 'Static Demo Simulation',
+      apiPlane: 'WUfB Deployment Service (Graph)',
       qualityUpdateDeferralDays: Number(body.qualityUpdateDeferralDays ?? 5),
       featureUpdateDeferralDays: Number(body.featureUpdateDeferralDays ?? 0),
       deadlineForQualityUpdatesDays: Number(body.deadlineForQualityUpdatesDays ?? 5),
       deadlineForFeatureUpdatesDays: Number(body.deadlineForFeatureUpdatesDays ?? 14),
       gracePeriodDays: Number(body.gracePeriodDays ?? 2),
-      autoRestartBehavior: String(body.autoRestartBehavior || 'Auto install and restart at maintenance time'),
+      autoRestartBehavior: ((body.autoRestartBehavior as UpdateRingPolicy['autoRestartBehavior']) || 'Auto install and restart without end-user control'),
       activeHoursStart: '08:00',
       activeHoursEnd: '18:00',
       allowWindows11Upgrade: Boolean(body.allowWindows11Upgrade ?? true),
       assignedDevices: 10,
       complianceRate: 85,
       status: 'Active',
+      modifiedBy: demoState.user.email,
       lastModified: new Date().toISOString(),
     };
     demoState.updateRings = [...demoState.updateRings, newRing];
-    recordDemoAudit('CREATE_RING_DEMO', 'UpdateRing', newRing.name, 'Created ring in static browser demo.');
+    recordDemoAudit('Update Ring', 'UpdateRing', newRing.name, 'Created ring in static browser demo.');
     return { ring: newRing, meta: buildDemoMeta() } as T;
   }
 
@@ -1089,17 +1119,18 @@ async function handleStaticDemo<T>(path: string, options: RequestInit = {}): Pro
       name: String(body.name || 'Feature Rollout'),
       description: String(body.description || 'Static demo feature policy.'),
       targetVersion: String(body.targetVersion || 'Windows 11, version 24H2'),
-      rolloutMode: String(body.rolloutMode || 'Gradual Rollout'),
+      rolloutMode: ((body.rolloutMode as FeatureUpdatePolicy['rolloutMode']) || 'Immediate'),
       offerStartDate: String(body.offerStartDate || '2026-12-21'),
+      assignedGroupId: 'ent-grp-prod-002',
+      lastModified: new Date().toISOString(),
       deploymentGroup: (body.deploymentGroup as FeatureUpdatePolicy['deploymentGroup']) || 'Production',
-      apiPlane: 'Static Demo Simulation',
+      apiPlane: 'WUfB Deployment Service (Graph)',
       succeededCount: 0,
       inProgressCount: 5,
-      failedCount: 0,
-      status: 'Active',
+      failedCount: 0,      status: 'Active',
     };
     demoState.featurePolicies = [...demoState.featurePolicies, created];
-    recordDemoAudit('CREATE_FEATURE_POLICY_DEMO', 'FeaturePolicy', created.name, 'Created feature policy in demo.');
+    recordDemoAudit('Feature Policy', 'FeaturePolicy', created.name, 'Created feature policy in demo.');
     return { policy: created, meta: buildDemoMeta() } as T;
   }
 
@@ -1113,15 +1144,16 @@ async function handleStaticDemo<T>(path: string, options: RequestInit = {}): Pro
       kbArticle: String(body.kbArticle || 'KB5048667'),
       expediteEnabled: Boolean(body.expediteEnabled ?? true),
       daysUntilForcedReboot: Number(body.daysUntilForcedReboot ?? 2),
+      assignedGroupId: 'ent-grp-pilot-001',
+      lastModified: new Date().toISOString(),
       deploymentGroup: (body.deploymentGroup as QualityUpdatePolicy['deploymentGroup']) || 'Pilot',
-      apiPlane: 'Static Demo Simulation',
+      apiPlane: 'WUfB Deployment Service (Graph)',
       installedCount: 0,
       pendingCount: 8,
-      failedCount: 0,
-      status: 'Active',
+      failedCount: 0,      status: 'Active',
     };
     demoState.qualityPolicies = [...demoState.qualityPolicies, created];
-    recordDemoAudit('CREATE_QUALITY_POLICY_DEMO', 'QualityPolicy', created.name, 'Created quality policy in demo.');
+    recordDemoAudit('Quality Policy', 'QualityPolicy', created.name, 'Created quality policy in demo.');
     return { policy: created, meta: buildDemoMeta() } as T;
   }
 
@@ -1132,7 +1164,7 @@ async function handleStaticDemo<T>(path: string, options: RequestInit = {}): Pro
         ? { ...dp, approvedDriversCount: dp.approvedDriversCount + dp.pendingReviewCount, pendingReviewCount: 0 }
         : dp
     );
-    recordDemoAudit('APPROVE_DRIVERS_DEMO', 'DriverPolicy', id, 'Approved pending drivers in static demo.');
+    recordDemoAudit('Driver Policy', 'DriverPolicy', id, 'Approved pending drivers in static demo.');
     return { ok: true, meta: buildDemoMeta() } as T;
   }
 
@@ -1144,20 +1176,19 @@ async function handleStaticDemo<T>(path: string, options: RequestInit = {}): Pro
       changeType: (body.changeType as PolicyChangeRequest['changeType']) || 'Modify Update Ring',
       targetPolicyId: body.targetPolicyId || 'ring-prod',
       targetPolicyName: String(body.targetPolicyName || 'Production Ring - General Fleet'),
-      deploymentGroup: (body.deploymentGroup as PolicyChangeRequest['deploymentGroup']) || 'Production',
+      
       requestedByName: demoState.user.displayName,
       requestedByEmail: demoState.user.email,
       status: 'Approved',
       payload: (body.payload as Record<string, unknown>) || {},
       impact: {
         affectedDevicesCount: 16,
-        targetGroup: String(body.deploymentGroup || 'Production'),
-        apiPlane: 'Static Demo Simulation',
-      },
-      createdAt: new Date().toISOString(),
-    };
+        targetGroup: ((body.impact?.targetGroup as DeploymentGroupType) || 'Production'),
+        conflictDetected: false,
+        apiPlane: 'WUfB Deployment Service (Graph)',
+      },    };
     demoState.changeRequests = [cr, ...demoState.changeRequests];
-    recordDemoAudit('CREATE_CR_DEMO', 'ChangeRequest', cr.id, cr.title);
+    recordDemoAudit('Update Ring', 'ChangeRequest', cr.id, cr.title);
     return { changeRequest: cr, meta: buildDemoMeta() } as T;
   }
 
@@ -1375,8 +1406,8 @@ async function handleStaticDemo<T>(path: string, options: RequestInit = {}): Pro
     demoState.lastSyncedAt = now;
     const job: GraphSyncJob = {
       id: `sync-demo-${Date.now()}`,
-      syncType: 'Static Demo Refresh',
-      status: 'Completed',
+      syncType: 'Manual',
+      status: 'Succeeded',
       devicesSynced: demoState.devices.length,
       policiesSynced: demoState.updateRings.length + demoState.featurePolicies.length + demoState.qualityPolicies.length,
       pagesFetched: 1,
@@ -1839,4 +1870,5 @@ export const apiClient = {
   }> {
     return requestJson('/api/admin/audit-integrity');
   },
+      requestedAt: new Date().toISOString(),
 };
