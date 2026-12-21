@@ -2,13 +2,16 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig} from 'vite';
+import { defineConfig } from 'vite';
 
 const rootDir = import.meta.dirname;
+const isGitHubPages = process.env.GITHUB_ACTIONS === 'true' || process.env.VITE_STATIC_DEMO === 'true';
+const basePath = process.env.VITE_BASE_PATH || (isGitHubPages ? '/intune-update-manager/' : '/');
 
 export default defineConfig(() => {
   const disableHmr = process.env.DISABLE_HMR === 'true';
   return {
+    base: basePath,
     plugins: [
       react(),
       tailwindcss(),
@@ -26,7 +29,7 @@ export default defineConfig(() => {
           const srcAssets = path.resolve(rootDir, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
-            fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+            fs.cpSync(srcAssets, distAssets, { recursive: true, force: true });
           }
         },
       },
