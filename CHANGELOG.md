@@ -1,5 +1,27 @@
 # Changelog
 
+## [Unreleased] - 2026-12-22 — Post-R3 Hardening, Scope & Static Demo (PR #4 – #15)
+### Features
+- **Update status from build numbers**: device update status is calculated by comparing the OS build number with Microsoft's Windows Update catalog, because Graph has no direct field for it. Status stays `Unknown` until `enable_wufb_ds_beta = true` (Terraform variable, default `false`); the `/beta` endpoints have no Microsoft SLA.
+- **Device data scope**: administrators can be limited by Intune device category and/or deployment group, enforced on the server, with a settings dialog under Administration → RBAC. Scoped users cannot see or change Policies, Audit and Notifications.
+- **Devices table**: server-side sorting and pagination, fixed the error when opening `#devices` directly, and the table no longer overflows the screen.
+- **Windows 11 25H2** is shown correctly; fixed editing of existing Update Rings.
+- **Static demo on GitHub Pages** (`.github/workflows/deploy-pages.yml`, `VITE_STATIC_DEMO`): simulated fleet data running entirely in the browser.
+
+### Release engineering
+- The Azure deploy workflow must pass the full CI pipeline first.
+- **Deploy the image that CI scanned (#12)**: CI exports the image that passed the smoke test and Trivy as the `scanned-image` artifact (`export-image` input, default `false`); the deploy job loads it, checks the image ID, tags it and pushes it to ACR. `docker build` was removed from the deploy job.
+- The load benchmark runs an unmeasured warm-up round before sampling; the SLO thresholds are unchanged.
+- `bun.lock` is the only lockfile; the Pages workflow uses `bun install --frozen-lockfile` like CI.
+
+### Fixes
+- **Empty device scope no longer means "no limit" (#13)**: the scope dialog warned that nothing selected shows no devices, but `{}` was normalised to `null` (no limit). Only `null`/`undefined` now mean no limit.
+- **Demo mode safety (#15)**: the web client no longer switches to fabricated demo data when the real API returns 404/405 or is unreachable; demo mode is entered only through `VITE_STATIC_DEMO`, a `github.io` host or `setStaticDemoMode`. Restored `src/index.css` so the class-based dark theme, fonts and scrollbars work.
+
+### Verification
+- Migrations `001`–`008` and the three device-scope SQL statements were run once against PostgreSQL 16 (Docker); this check is manual and is not part of CI.
+- Test suite: 150 passed, 1 skipped.
+
 ## [0.3.0] - 2026-12-12 — Production Remediation (R0 – R3)
 ### R0 — Production Safety
 - Migrated IaC from GCP to Azure Container Apps + Azure PostgreSQL Flexible Server + Key Vault (`infra/terraform/main.tf`).
