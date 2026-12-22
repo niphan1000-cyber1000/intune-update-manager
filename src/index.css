@@ -1,27 +1,51 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
-@layer utilities {
-  .ui-skeleton {
-    @apply rounded-md bg-slate-200/80 dark:bg-slate-800/80 motion-safe:animate-pulse;
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-sans: 'Public Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
   }
 
-  .ui-btn {
-    @apply motion-safe:transition-[background-color,border-color,color,transform,box-shadow] motion-safe:duration-150 motion-safe:ease-out active:motion-safe:scale-[0.98];
+  html {
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
 
-  .ui-hover-card {
-    @apply motion-safe:transition-[transform,box-shadow,border-color] motion-safe:duration-150 motion-safe:ease-out hover:motion-safe:-translate-y-0.5;
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
   }
 
-  .ui-toast-success {
-    @apply motion-safe:transition-all motion-safe:duration-200 motion-safe:ease-out;
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
   }
+}
 
-  .ui-toggle-track {
-    @apply motion-safe:transition-colors motion-safe:duration-150 motion-safe:ease-out;
-  }
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
 
-  .ui-toggle-thumb {
-    @apply motion-safe:transition-transform motion-safe:duration-150 motion-safe:ease-out;
-  }
+/* Custom subtle scrollbars for dense enterprise data tables */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: rgba(148, 163, 184, 0.35);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(100, 116, 139, 0.55);
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background-color: rgba(71, 85, 105, 0.55);
 }

@@ -1075,15 +1075,15 @@ async function requestJson<T>(path: string, options: RequestInit = {}): Promise<
     let parsed: unknown = {};
     if (text) { try { parsed = JSON.parse(text); } catch { parsed = { error: text }; } }
     if (!response.ok) {
-      if (response.status === 404 || response.status === 405) { staticDemoForced = true; return handleStaticDemo<T>(path, options); }
       const errObj = parsed as { error?: string; code?: string };
       throw new ApiError(errObj.error || `Request failed (${response.status})`, response.status, errObj.code);
     }
     return parsed as T;
   } catch (err) {
     if (err instanceof ApiError) throw err;
-    staticDemoForced = true;
-    return handleStaticDemo<T>(path, options);
+    // Never fall back to fabricated data when the real API is unreachable: an admin could mistake it for live fleet data.
+    // Static demo mode is only entered explicitly (VITE_STATIC_DEMO build flag, *.github.io host, or setStaticDemoMode).
+    throw new ApiError('Cannot reach the API. Check the connection and try again.', 0, 'NETWORK_ERROR');
   }
 }
 export const apiClient = {

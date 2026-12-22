@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - feat/device-scope
   workflow_dispatch:
 
 permissions:
@@ -23,23 +22,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: oven-sh/setup-bun@v2
         with:
-          node-version: 22
-          cache: npm
+          bun-version: latest
 
-      - name: Install dependencies
-        run: npm ci --legacy-peer-deps || npm install --legacy-peer-deps
-
-      - name: Install react-is if missing
-        run: npm install react-is --no-save --legacy-peer-deps
+      - name: Install dependencies (same frozen lockfile as CI)
+        run: bun install --frozen-lockfile
 
       - name: Build static demo
         env:
           VITE_STATIC_DEMO: "true"
           VITE_BASE_PATH: "/intune-update-manager/"
-        run: npm run build
+        run: bun run build
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
