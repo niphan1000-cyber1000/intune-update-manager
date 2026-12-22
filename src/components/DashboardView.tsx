@@ -263,7 +263,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           return (
             <div
               key={seg.key}
-              style={{ width: ${barPct}%, backgroundColor: seg.color }}
+                style={{ width: `${barPct}%`, backgroundColor: seg.color }}
               title={${seg.key}:   (%)}
             />
           );
