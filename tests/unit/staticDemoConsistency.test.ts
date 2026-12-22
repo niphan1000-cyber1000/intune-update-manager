@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { apiClient, setStaticDemoMode } from '../../src/services/apiClient.ts';
 
@@ -24,5 +25,28 @@ describe('static demo data is internally consistent', () => {
     const expected = devices.filter((d) => d.windowsEdition.startsWith('Windows 10') && d.windows11Eligible === true).length;
     expect(kpis.win11EligibleCount).toBe(expected);
     expect(kpis.win11EligibleCount).toBeLessThan(kpis.totalDevices);
+  });
+
+  it('alert and policy counts never exceed the devices in their group', async () => {
+    const { devices } = await apiClient.getDevices();
+    const inTier = (tier: string) => devices.filter((d) => d.deploymentGroup === tier).length;
+    const { recentAlerts } = await apiClient.getDashboardOverview();
+    const conflict = recentAlerts.find((a) => a.category === 'Policy Conflict');
+    expect(conflict?.affectedCount).toBe(inTier('Production'));
+
+    const policies = await apiClient.getPolicies();
+    for (const p of policies.featurePolicies) {
+      expect(p.succeededCount + p.inProgressCount + p.failedCount).toBeLessThanOrEqual(inTier(p.deploymentGroup));
+    }
+    for (const p of policies.qualityPolicies) {
+      expect(p.installedCount + p.pendingCount + p.failedCount).toBeLessThanOrEqual(inTier(p.deploymentGroup));
+    }
+  });
+});
+
+describe('dashboard charts', () => {
+  it('shows whole device counts on the version distribution axis', () => {
+    const source = readFileSync(new URL('../../src/components/DashboardView.tsx', import.meta.url), 'utf8');
+    expect(source).toMatch(/<XAxis type="number" allowDecimals=\{false\}/);
   });
 });
