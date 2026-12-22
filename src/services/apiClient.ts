@@ -831,7 +831,7 @@ function buildDashboardOverview(): DashboardOverviewResponse {
   const staleDevices = demoState.devices.filter((d) => d.updateStatus === 'Stale (>90d)' || (d.daysSinceCheckIn !== null && d.daysSinceCheckIn > 90)).length;
   const compliantDevices = demoState.devices.filter((d) => d.complianceStatus === 'Compliant').length;
   const compliancePercentage = Number(((compliantDevices / Math.max(1, totalDevices)) * 100).toFixed(1));
-  const win11EligibleCount = demoState.devices.filter((d) => d.hardwareReadiness?.status === 'Eligible').length;
+  const win11EligibleCount = demoState.devices.filter((d) => d.windowsEdition.startsWith('Windows 10') && d.windows11Eligible === true).length;
   const activeAlertsCount = demoState.notifications.filter((n) => !n.acknowledged).length;
   const pct = (n: number) => Number(((n / Math.max(1, totalDevices)) * 100).toFixed(1));
   return {
@@ -858,7 +858,7 @@ function buildDashboardOverview(): DashboardOverviewResponse {
       { week: 'W-1', compliant: 80, upToDate: 74, failed: 1 },
       { week: 'Current', compliant: compliancePercentage, upToDate: pct(upToDate), failed: failedUpdates },
     ],
-    ringSummaries: demoState.groups,
+    ringSummaries: demoGroupTotals(),
     policyConflicts: computeConflicts(demoState.updateRings),
     recentAlerts: demoState.notifications.filter((n) => !n.acknowledged).slice(0, 4),
     meta: buildDemoMeta(),
@@ -915,6 +915,20 @@ function escapeCsvCell(value: unknown): string {
   if (/^[=+\-@\t\r]/.test(str)) str = "'" + str;
   return /[",\n\r]/.test(str) ? '"' + str.replace(/"/g, '""') + '"' : str;
 }
+function demoGroupTotals(): DeploymentGroup[] {
+  return demoState.groups.map((group) => {
+    const members = demoState.devices.filter((d) => d.deploymentGroup === group.tier);
+    const compliant = members.filter((d) => d.complianceStatus === 'Compliant').length;
+    return {
+      ...group,
+      deviceCount: members.length,
+      upToDateCount: members.filter((d) => d.updateStatus === 'Up to date').length,
+      pendingCount: members.filter((d) => ['Downloading', 'Pending install', 'Pending restart'].includes(d.updateStatus)).length,
+      failedCount: members.filter((d) => d.updateStatus === 'Failed').length,
+      compliancePercent: members.length ? Number(((compliant / members.length) * 100).toFixed(1)) : 100,
+    };
+  });
+}
 async function handleStaticDemo<T>(path: string, options: RequestInit = {}): Promise<T> {
   const [rawPath] = path.split('?');
   const method = (options.method || 'GET').toUpperCase();
@@ -944,7 +958,7 @@ async function handleStaticDemo<T>(path: string, options: RequestInit = {}): Pro
     const safePage = Math.min(page, totalPages);
     return { devices: filtered.slice((safePage - 1) * pageSize, safePage * pageSize), totalCount: demoState.devices.length, filteredCount, page: safePage, pageSize, totalPages, meta: buildDemoMeta() } as T;
   }
-  if (rawPath === '/api/policies') return { updateRings: demoState.updateRings, featurePolicies: demoState.featurePolicies, qualityPolicies: demoState.qualityPolicies, driverPolicies: demoState.driverPolicies, conflicts: computeConflicts(demoState.updateRings), groups: demoState.groups, changeRequests: demoState.changeRequests, policyVersions: demoState.policyVersions, meta: buildDemoMeta() } as T;
+  if (rawPath === '/api/policies') return { updateRings: demoState.updateRings, featurePolicies: demoState.featurePolicies, qualityPolicies: demoState.qualityPolicies, driverPolicies: demoState.driverPolicies, conflicts: computeConflicts(demoState.updateRings), groups: demoGroupTotals(), changeRequests: demoState.changeRequests, policyVersions: demoState.policyVersions, meta: buildDemoMeta() } as T;
   if (rawPath.startsWith('/api/policies/rings/') && method === 'PATCH') {
     const id = decodeURIComponent(rawPath.replace('/api/policies/rings/', ''));
     const body = options.body ? (JSON.parse(String(options.body)) as Partial<UpdateRingPolicy>) : {};
@@ -1004,12 +1018,12 @@ async function handleStaticDemo<T>(path: string, options: RequestInit = {}): Pro
     recordDemoAudit('Update Ring', 'Update Ring', crId, `Action ${action} in static demo.`);
     return { ok: true, meta: buildDemoMeta() } as T;
   }
-  if (rawPath === '/api/groups') return { groups: demoState.groups.map((g) => ({ ...g, devices: demoState.devices.filter((d) => d.deploymentGroup === g.tier) })), meta: buildDemoMeta() } as T;
+  if (rawPath === '/api/groups') return { groups: demoGroupTotals().map((g) => ({ ...g, devices: demoState.devices.filter((d) => d.deploymentGroup === g.tier) })), meta: buildDemoMeta() } as T;
   if (rawPath === '/api/groups/reassign-device' && method === 'PATCH') {
     const body = options.body ? (JSON.parse(String(options.body)) as { deviceId?: string; targetGroupId?: string }) : {};
     const targetGrp = demoState.groups.find((g) => g.id === body.targetGroupId);
     if (body.deviceId && targetGrp) {
-      demoState.devices = demoState.devices.map((d) => d.id === body.deviceId ? { ...d, deploymentGroup: targetGrp.tier, ringName: targetGrp.ringName } : d);
+      demoState.devices = demoState.devices.map((d) => d.id === body.deviceId ? { ...d, deploymentGroupId: targetGrp.id, deploymentGroup: targetGrp.tier, ringName: targetGrp.ringName } : d);
       recordDemoAudit('Deployment Group', 'Deployment Group', body.deviceId, `Moved to ${targetGrp.tier}`);
     }
     return { ok: true, meta: buildDemoMeta() } as T;
