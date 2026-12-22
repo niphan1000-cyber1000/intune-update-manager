@@ -863,9 +863,9 @@ function buildDashboardOverview(): DashboardOverviewResponse {
       { name: 'Feature Lag / Stale', value: staleDevices, color: '#D97706' },
     ],
     deploymentTrends: [
-          { week: 'W-3', compliant: 0, upToDate: 0, failed: 1 },
-          { week: 'W-2', compliant: 20, upToDate: 20, failed: 1 },
-          { week: 'W-1', compliant: 20, upToDate: 20, failed: 1 },
+        { week: 'W-3', compliant: 60, upToDate: 60, failed: 1 },
+        { week: 'W-2', compliant: 80, upToDate: 80, failed: 1 },
+        { week: 'W-1', compliant: 80, upToDate: 80, failed: 1 },
           { week: 'Current', compliant: compliancePercentage, upToDate: pct(upToDate), failed: failedUpdates },
         ],
     ringSummaries: demoGroupTotals(),

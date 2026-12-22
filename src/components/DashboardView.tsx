@@ -67,9 +67,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     color: darkMode ? '#F1F5F9' : '#0F172A',
   };
 
-  // Active check-in devices for horizontal Intune security risk bar (excluding >90d like Intune Admin Center)
-  const activeBarSegments = securityBreakdown.filter((s) => s.key !== 'Not checked in 90+ days');
-  const activeTotal = activeBarSegments.reduce((acc, s) => acc + s.count, 0) || 1;
+  // All fleet devices across security states (including stale devices not checked in 90+ days)
+  const activeBarSegments = securityBreakdown;
+  const activeTotal = Math.max(1, kpis.totalDevices || securityBreakdown.reduce((acc, s) => acc + s.count, 0) || 1);
 
   const securityDonutData = [
     { name: 'Current', value: securityBreakdown.find((s) => s.key === 'Current')?.count ?? 0, color: '#16A34A' },
@@ -246,7 +246,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </span>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              {kpis.totalDevices} total managed devices &middot; Bar excludes devices not checked in 90+ days
+              {kpis.totalDevices} total managed devices &middot; Includes stale devices (90+ days) in grey (20% per device)
             </p>
 
             {/* Stacked Horizontal Risk Bar (exact Intune reference pattern) */}
