@@ -257,11 +257,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             >
               {activeBarSegments.map((seg) => {
           const barPct = Number(((seg.count / activeTotal) * 100).toFixed(1));
-                if (barPct <= 0) return null;
-                return (
-                  <div
-                    key={seg.key}
-                    style={{ width: `${barPct}%`, backgroundColor: seg.color }}
+        {activeBarSegments.map((seg) => {
+          const barPct = Number(((seg.count / activeTotal) * 100).toFixed(1));
+          if (barPct <= 0) return null;
+          return (
+            <div
+              key={seg.key}
+              style={{ width: ${barPct}%, backgroundColor: seg.color }}
+              title={${seg.key}:   (%)}
+            />
+          );
+        })}
               title={`${seg.key}: ${seg.count} ${seg.count === 1 ? 'device' : 'devices'} (${barPct}%)`}
                   />
                 );
