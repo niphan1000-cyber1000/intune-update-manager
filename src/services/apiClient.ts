@@ -238,11 +238,11 @@ function createInitialDemoState(): DemoState {
       ringName: 'Pilot Ring - Early Validation',
       maintenanceWindow: 'Daily 01:00-04:00 ICT',
       ownerEmail: 'pilot-lead@contoso-intune.local',
-      deviceCount: 8,
-      upToDateCount: 7,
+      deviceCount: 1,
+      upToDateCount: 1,
       failedCount: 0,
-      pendingCount: 1,
-      compliancePercent: 87.5,
+      pendingCount: 0,
+      compliancePercent: 100,
     },
     {
       id: 'grp-prod',
@@ -254,11 +254,11 @@ function createInitialDemoState(): DemoState {
       ringName: 'Production Ring - General Fleet',
       maintenanceWindow: 'Weekdays 22:00-05:00 ICT',
       ownerEmail: 'endpoint-ops@contoso-intune.local',
-      deviceCount: 16,
-      upToDateCount: 12,
-      failedCount: 2,
-      pendingCount: 2,
-      compliancePercent: 81.3,
+      deviceCount: 3,
+      upToDateCount: 1,
+      failedCount: 1,
+      pendingCount: 1,
+      compliancePercent: 33.3,
     },
     {
       id: 'grp-crit',
@@ -270,11 +270,11 @@ function createInitialDemoState(): DemoState {
       ringName: 'Critical Systems Ring - Controlled',
       maintenanceWindow: 'Sunday 00:00-04:00 ICT',
       ownerEmail: 'soc-ops@contoso-intune.local',
-      deviceCount: 6,
-      upToDateCount: 4,
+      deviceCount: 1,
+      upToDateCount: 0,
       failedCount: 1,
-      pendingCount: 1,
-      compliancePercent: 83.3,
+      pendingCount: 0,
+      compliancePercent: 0,
     },
   ];
   const devices: ManagedWindowsDevice[] = [
@@ -538,8 +538,8 @@ function createInitialDemoState(): DemoState {
       activeHoursStart: '08:00',
       activeHoursEnd: '18:00',
       allowWindows11Upgrade: true,
-      assignedDevices: 8,
-      complianceRate: 87.5,
+      assignedDevices: 1,
+      complianceRate: 100,
       status: 'Active',
       lastModified: now,
       modifiedBy: user.email,
@@ -560,8 +560,8 @@ function createInitialDemoState(): DemoState {
       activeHoursStart: '08:00',
       activeHoursEnd: '18:00',
       allowWindows11Upgrade: true,
-      assignedDevices: 16,
-      complianceRate: 81.3,
+      assignedDevices: 3,
+      complianceRate: 33.3,
       status: 'Active',
       lastModified: now,
       modifiedBy: user.email,
@@ -582,8 +582,8 @@ function createInitialDemoState(): DemoState {
       activeHoursStart: '07:00',
       activeHoursEnd: '19:00',
       allowWindows11Upgrade: false,
-      assignedDevices: 6,
-      complianceRate: 83.3,
+      assignedDevices: 1,
+      complianceRate: 0,
       status: 'Active',
       lastModified: now,
       modifiedBy: user.email,
@@ -979,7 +979,7 @@ async function handleStaticDemo<T>(path: string, options: RequestInit = {}): Pro
   if (rawPath === '/api/policies/rings' && method === 'POST') {
     const body = options.body ? (JSON.parse(String(options.body)) as Partial<UpdateRingPolicy>) : {};
     const now = new Date().toISOString();
-    const newRing: UpdateRingPolicy = { id: `ring-${Date.now()}`, name: String(body.name || 'Custom Ring'), description: String(body.description || 'Created in static browser demo.'), deploymentGroup: (body.deploymentGroup as DeploymentGroupType) || 'Production', assignedGroupId: 'ent-grp-prod-002', apiPlane: 'Intune WUfB Ring API', qualityUpdateDeferralDays: Number(body.qualityUpdateDeferralDays ?? 5), featureUpdateDeferralDays: Number(body.featureUpdateDeferralDays ?? 0), deadlineForQualityUpdatesDays: Number(body.deadlineForQualityUpdatesDays ?? 5), deadlineForFeatureUpdatesDays: Number(body.deadlineForFeatureUpdatesDays ?? 14), gracePeriodDays: Number(body.gracePeriodDays ?? 2), autoRestartBehavior: (body.autoRestartBehavior as UpdateRingPolicy['autoRestartBehavior']) || 'Auto install and restart without end-user control', activeHoursStart: '08:00', activeHoursEnd: '18:00', allowWindows11Upgrade: Boolean(body.allowWindows11Upgrade ?? true), assignedDevices: 10, complianceRate: 85, status: 'Active', lastModified: now, modifiedBy: demoState.user.email };
+    const newRing: UpdateRingPolicy = { id: `ring-${Date.now()}`, name: String(body.name || 'Custom Ring'), description: String(body.description || 'Created in static browser demo.'), deploymentGroup: (body.deploymentGroup as DeploymentGroupType) || 'Production', assignedGroupId: 'ent-grp-prod-002', apiPlane: 'Intune WUfB Ring API', qualityUpdateDeferralDays: Number(body.qualityUpdateDeferralDays ?? 5), featureUpdateDeferralDays: Number(body.featureUpdateDeferralDays ?? 0), deadlineForQualityUpdatesDays: Number(body.deadlineForQualityUpdatesDays ?? 5), deadlineForFeatureUpdatesDays: Number(body.deadlineForFeatureUpdatesDays ?? 14), gracePeriodDays: Number(body.gracePeriodDays ?? 2), autoRestartBehavior: (body.autoRestartBehavior as UpdateRingPolicy['autoRestartBehavior']) || 'Auto install and restart without end-user control', activeHoursStart: '08:00', activeHoursEnd: '18:00', allowWindows11Upgrade: Boolean(body.allowWindows11Upgrade ?? true), assignedDevices: 3, complianceRate: 85, status: 'Active', lastModified: now, modifiedBy: demoState.user.email };
     demoState.updateRings = [...demoState.updateRings, newRing];
     recordDemoAudit('Update Ring', 'Update Ring', newRing.name, 'Created ring in static browser demo.');
     return { ring: newRing, meta: buildDemoMeta() } as T;

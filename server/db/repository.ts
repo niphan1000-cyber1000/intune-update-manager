@@ -1171,7 +1171,7 @@ export const repository = {
 
     return rings.map((ring) => {
       const grp = groups.find((g) => g.entraGroupId === ring.assignedGroupId || g.tier === ring.deploymentGroup);
-      return grp ? { ...ring, assignedDevices: grp.deviceCount, complianceRate: grp.compliancePercent } : ring;
+      return ring;
     });
   },
 
