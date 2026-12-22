@@ -204,6 +204,16 @@ interface DemoState {
   members: RbacMember[];
   syncJobs: GraphSyncJob[];
 }
+const DEMO_PENDING_STATUSES = ['Downloading', 'Pending install', 'Pending restart'];
+function demoTierCounts(devices: ManagedWindowsDevice[], tier: string) {
+  const members = devices.filter((d) => d.deploymentGroup === tier);
+  return {
+    total: members.length,
+    upToDate: members.filter((d) => d.updateStatus === 'Up to date').length,
+    pending: members.filter((d) => DEMO_PENDING_STATUSES.includes(d.updateStatus)).length,
+    failed: members.filter((d) => d.updateStatus === 'Failed').length,
+  };
+}
 function createInitialDemoState(): DemoState {
   const now = '2026-12-21T01:00:00.000Z';
   const user: SessionUser = {
@@ -590,9 +600,9 @@ function createInitialDemoState(): DemoState {
       deploymentGroup: 'Production',
       assignedGroupId: 'ent-grp-prod-002',
       apiPlane: 'WUfB Deployment Service (Graph)',
-      succeededCount: 12,
-      inProgressCount: 2,
-      failedCount: 2,
+      succeededCount: demoTierCounts(devices, 'Production').upToDate,
+      inProgressCount: demoTierCounts(devices, 'Production').pending,
+      failedCount: demoTierCounts(devices, 'Production').failed,
       status: 'Active',
       lastModified: now,
     },
@@ -609,9 +619,9 @@ function createInitialDemoState(): DemoState {
       deploymentGroup: 'Pilot',
       assignedGroupId: 'ent-grp-pilot-001',
       apiPlane: 'WUfB Deployment Service (Graph)',
-      installedCount: 23,
-      pendingCount: 4,
-      failedCount: 3,
+      installedCount: demoTierCounts(devices, 'Pilot').upToDate,
+      pendingCount: demoTierCounts(devices, 'Pilot').pending,
+      failedCount: demoTierCounts(devices, 'Pilot').failed,
       status: 'Active',
       lastModified: now,
     },
@@ -645,7 +655,7 @@ function createInitialDemoState(): DemoState {
       status: 'Pending Approval',
       payload: { featureUpdateDeferralDays: 0 },
       impact: {
-        affectedDevicesCount: 16,
+        affectedDevicesCount: demoTierCounts(devices, 'Production').total,
         targetGroup: 'Production',
         apiPlane: 'Intune WUfB Ring API',
         conflictDetected: true,
@@ -683,7 +693,7 @@ function createInitialDemoState(): DemoState {
       title: 'Ring feature deferral > 0d alongside active Feature Policy on Production',
       message: 'Both ring-level feature deferral (14d) and WUfB Feature Policy are configured.',
       recommendedAction: 'Set ring featureUpdateDeferralDays to 0d to prevent conflicting evaluation.',
-      affectedCount: 16,
+      affectedCount: demoTierCounts(devices, 'Production').total,
       acknowledged: false,
       createdAt: now,
       relatedModule: 'policies',
