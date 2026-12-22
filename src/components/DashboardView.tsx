@@ -255,24 +255,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               role="img"
               aria-label="Security update risk distribution bar"
             >
-              {activeBarSegments.map((seg) => {
-          const barPct = Number(((seg.count / activeTotal) * 100).toFixed(1));
-        {activeBarSegments.map((seg) => {
-          const barPct = Number(((seg.count / activeTotal) * 100).toFixed(1));
-          if (barPct <= 0) return null;
-          return (
-            <div
-              key={seg.key}
-                style={{ width: `${barPct}%`, backgroundColor: seg.color }}
-              title={${seg.key}:   (%)}
-            />
-          );
-        })}
-              title={`${seg.key}: ${seg.count} ${seg.count === 1 ? 'device' : 'devices'} (${barPct}%)`}
-                  />
-                );
-              })}
-            </div>
+            {activeBarSegments.map((seg) => {
+              const barPct = Number(((seg.count / activeTotal) * 100).toFixed(1));
+              if (barPct <= 0) return null;
+              return (
+                <div
+                  key={seg.key}
+                  style={{ width: `${barPct}%`, backgroundColor: seg.color }}
+                  title={`${seg.key}: ${seg.count} ${seg.count === 1 ? 'device' : 'devices'} (${barPct}%)`}
+                />
+              );
+            })}
+          </div>
 
             {/* Detailed Security Posture Rows */}
             <div className="mt-4 divide-y divide-slate-100 dark:divide-slate-800">
