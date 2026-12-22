@@ -189,7 +189,7 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
     setPendingAction({
       title: `${nextStatus === 'Paused' ? 'Pause' : 'Resume'} Update Ring`,
       description: `Change status of "${ring.name}" from ${ring.status} to ${nextStatus}.`,
-      impactSummary: `Affects ${ring.assignedDevices} devices in ${ring.deploymentGroup} (${ring.assignedGroupId}) via ${ring.apiPlane}.`,
+      impactSummary: `Affects ${ring.assignedDevices} {ring.assignedDevices === 1 ? 'device' : 'devices'} in ${ring.deploymentGroup} (${ring.assignedGroupId}) via ${ring.apiPlane}.`,
       confirmLabel: nextStatus === 'Paused' ? 'Pause Ring' : 'Resume Ring',
       run: async () => {
         await apiClient.updateRing(ring.id, { status: nextStatus, confirmed: true });
@@ -248,7 +248,7 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
       description: live
         ? `Create a Change Request for "${ring.name}". It is applied to Microsoft Graph only after an independent administrator approves it. ${summary}.`
         : `Apply these settings to "${ring.name}" in the sandbox. ${summary}.`,
-      impactSummary: `Affects ${ring.assignedDevices} devices in ${ring.deploymentGroup} (${ring.assignedGroupId}) via ${ring.apiPlane}.`,
+      impactSummary: `Affects ${ring.assignedDevices} {ring.assignedDevices === 1 ? 'device' : 'devices'} in ${ring.deploymentGroup} (${ring.assignedGroupId}) via ${ring.apiPlane}.`,
       confirmLabel: live ? 'Submit Change Request' : 'Save Changes',
       run: async () => {
         if (live) {
@@ -591,7 +591,7 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
                           </div>
                         </td>
                         <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap">
-                          <div className="font-medium text-slate-900 dark:text-slate-100">{ring.assignedDevices} devices</div>
+                          <div className="font-medium text-slate-900 dark:text-slate-100">{ring.assignedDevices} {ring.assignedDevices === 1 ? 'device' : 'devices'}</div>
                           <div className="text-[11px] text-slate-500 dark:text-slate-400">{ring.complianceRate}% compliant</div>
                         </td>
                         <td className="py-3 px-4 whitespace-nowrap">
@@ -1046,7 +1046,7 @@ export const UpdatePoliciesView: React.FC<UpdatePoliciesViewProps> = ({
                         <span className="text-slate-600 dark:text-slate-400">{cr.changeType}</span>
                         <span className="text-slate-400">&middot;</span>
                         <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                          Impact: {cr.impact.affectedDevicesCount} devices ({cr.impact.targetGroup})
+                          Impact: {cr.impact.affectedDevicesCount} {cr.impact.affectedDevicesCount === 1 ? 'device' : 'devices'} ({cr.impact.targetGroup})
                         </span>
                       </div>
                       <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">{cr.title}</div>

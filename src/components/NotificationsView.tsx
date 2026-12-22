@@ -118,7 +118,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                     <span className="text-slate-600 dark:text-slate-400">{alert.category}</span>
                     <span className="text-slate-300 dark:text-slate-700">&middot;</span>
                     <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                      {alert.affectedCount} devices
+                      {alert.affectedCount} {alert.affectedCount === 1 ? 'device' : 'devices'}
                     </span>
                     <span className="text-slate-300 dark:text-slate-700">&middot;</span>
                     <span className="font-mono text-slate-500 dark:text-slate-400">

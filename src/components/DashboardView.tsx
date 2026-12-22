@@ -256,13 +256,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               aria-label="Security update risk distribution bar"
             >
               {activeBarSegments.map((seg) => {
-                const widthPct = (seg.count / activeTotal) * 100;
+          const barPct = Number(((seg.count / activeTotal) * 100).toFixed(1));
                 if (widthPct <= 0) return null;
                 return (
                   <div
                     key={seg.key}
                     style={{ width: `${widthPct}%`, backgroundColor: seg.color }}
-                    title={`${seg.key}: ${seg.count} devices (${seg.percent}%)`}
+              title={`${seg.key}: ${seg.count} ${seg.count === 1 ? 'device' : 'devices'} (${barPct}%)`}
                   />
                 );
               })}
@@ -281,7 +281,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     <span>{item.key}</span>
                   </div>
                   <div className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                    {item.percent}%{' '}
+                  {Number(((item.count / activeTotal) * 100).toFixed(1))}%{' '}
                     <span className="text-slate-500 dark:text-slate-400">({item.count})</span>
                   </div>
                 </div>
@@ -592,7 +592,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   <span className="text-slate-500 dark:text-slate-400">{alert.category}</span>
                   <span className="text-slate-300 dark:text-slate-700">&middot;</span>
                   <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                    {alert.affectedCount} devices
+                    {alert.affectedCount} {alert.affectedCount === 1 ? 'device' : 'devices'}
                   </span>
                 </div>
                 <div className="text-sm font-medium text-slate-900 dark:text-slate-100 mt-0.5 truncate">
